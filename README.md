@@ -1,6 +1,11 @@
 # Indigo
 
-<p align="center"><img src="assets/indigo-logo-256.png" alt="Indigo logo" width="128"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-light.png">
+    <img src="docs/assets/logo.png" alt="Indigo" width="420">
+  </picture>
+</p>
 
 [![Indigo ARM64 CI](https://github.com/Sami-Gor/indigo/actions/workflows/indigo-arm64-ci.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/indigo-arm64-ci.yml)
 ![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-blue)
@@ -59,7 +64,7 @@ dependency at all.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 96, indigo-net 36** (0 failed);
+- Verified baseline: suites **indigo-core 97, indigo-net 37** (0 failed);
   `Cargo.lock` has 285 packages and builds use `--locked`.
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
@@ -106,7 +111,7 @@ dependency at all.
     (ephemeral X25519 + HKDF-SHA256 via vodozemac), explicit-only
     device/cross-signing trust, and a QEMU two-boot round-trip proving trust
     and `next_batch` survive reboot.
-  - **Closeout:** AC1–AC8 met; suites **indigo-core 96, indigo-net 36**;
+  - **Closeout:** AC1–AC8 met; suites **indigo-core 97, indigo-net 37**;
     saved guest-log secret scans and `/data` plaintext scans report 0 hits.
 - **Stage 3 — merged, host-side (device execution still open):** jittered
   sync backoff, encrypted capped outbound queue, stable transaction ids with
