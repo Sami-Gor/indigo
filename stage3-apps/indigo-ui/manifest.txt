@@ -1,0 +1,2 @@
+caps:
+why: Minimal framebuffer UI for Gate 3C layout/input verification (no network, no keys, no /data)

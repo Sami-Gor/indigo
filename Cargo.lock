@@ -903,6 +903,7 @@ name = "indigo-core"
 version = "0.0.0"
 dependencies = [
  "getrandom 0.3.4",
+ "indigo-ui",
  "matrix-sdk-crypto",
  "matrix-sdk-sqlite",
  "matrix-sdk-store-encryption",
@@ -930,6 +931,11 @@ dependencies = [
 [[package]]
 name = "indigo-ui"
 version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "inout"

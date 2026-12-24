@@ -26,6 +26,7 @@ pub mod secret;
 pub mod store;
 pub mod sync;
 pub mod trust;
+pub mod view;
 
 /// Stage marker.
 pub const SHELL_STAGE: &str = "stage2-core-cp3";
