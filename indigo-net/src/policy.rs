@@ -240,6 +240,37 @@ mod cp3_tests {
     }
 }
 
+/// Stage 3 E2E (QEMU-only `e2e-proof` feature): the single bounded room-send
+/// target for the configured throwaway test room. Only PUT
+/// `m.room.encrypted` events with a bounded transaction id suffix are allowed;
+/// every other method, room, event type, path or suffix fails closed. The
+/// room id comes from the injected `/etc/indigo/test-config.json` and is never
+/// logged.
+pub fn is_allowed_e2e_send_target(method: u8, target: &str, room_id: &str) -> bool {
+    if method != crate::protocol::METHOD_PUT {
+        return false;
+    }
+    if room_id.len() < 2
+        || room_id.len() > 255
+        || !room_id.starts_with('!')
+        || !room_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b':' | b'-' | b'_' | b'.' | b'=' | b'+'))
+    {
+        return false;
+    }
+    if !cp3_path_syntax_ok(target) {
+        return false;
+    }
+    let prefix = format!("/_matrix/client/v3/rooms/{room_id}/send/m.room.encrypted/");
+    let Some(txn) = target.strip_prefix(&prefix) else {
+        return false;
+    };
+    !txn.is_empty()
+        && txn.len() <= 64
+        && txn.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Stage 2 Checkpoint 4: classic `/sync` (GET-only) with a strictly bounded
 /// query string. The path must be exactly `/sync`; query parameters are
 /// limited to `timeout` (decimal ms <= 5000), `since` (opaque cursor, URL-safe

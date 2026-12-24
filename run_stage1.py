@@ -18,51 +18,11 @@ sys.path.insert(0, str(VIOLET / "image/packages"))
 sys.path.insert(0, str(VIOLET / "targets/qemu"))
 import home_grid  # noqa: E402
 import run  # noqa: E402
+sys.path.insert(0, str(ROOT / "tools" / "e2e"))
+import guest  # noqa: E402
 
-SCRIPT = r"""#!/usr/bin/env python3
-import json, mmap, os, re, struct, sys, time
-ram = open(sys.argv[1], "r+b")
-log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
-LOG_OUT = os.environ.get("INDIGO_STAGE1_LOG", "")
-
-def text():
-    n = struct.unpack_from("<I", log, 4)[0]
-    data = bytes(log[8:4096])
-    if n <= len(data):
-        return data[:n].decode(errors="replace")
-    s = n % len(data)
-    return (data[s:] + data[:s]).decode(errors="replace")
-seen = ""
-def everything():
-    global seen
-    t = text()
-    for k in range(min(len(seen), len(t)), 0, -1):
-        if seen.endswith(t[:k]):
-            seen += t[k:]
-            return seen
-    seen += t
-    return seen
-def fail(why):
-    print("indigo stage1 test failed:", why, "\n--- log tail ---\n" + everything()[-8000:], file=sys.stderr)
-    if LOG_OUT:
-        open(LOG_OUT, "w", encoding="utf-8").write(everything())
-    sys.exit(1)
-def until(what, check, timeout=30.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(0.05)
-    fail(what)
-def tap(x, y):
-    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]) + bytes(6))
-    time.sleep(.10)
-
-until("Open Runtime ready", lambda: "[open] ready" in everything(), 120)
-until("Home shows", lambda: "home: shown" in everything(), 120)
-time.sleep(1.0)
-
-# Start indigo-net first (Cap::Net). It listens, then asks the runtime to go
+SCRIPT = guest.viewer_prelude("indigo stage1 test failed:", "INDIGO_STAGE1_LOG") + r"""
+# Start indigo-net first# Start indigo-net first (Cap::Net). It listens, then asks the runtime to go
 # Home so the script can launch indigo-core from Home.
 n = home_shown()
 start = len(everything())
@@ -112,33 +72,15 @@ print("indigo stage1: passed in guest (network-denied core <-> net worker over I
 
 def main():
     image_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else IMAGE
-    if not (image_arg / "qemu64.json").exists():
-        sys.exit(f"missing AArch64 image at {image_arg}")
-    cpio = (image_arg / "initfs.cpio").read_bytes()
-    for probe in ("indigo-core", "indigo-net"):
-        if f"apps/{probe}".encode() not in cpio:
-            sys.exit(f"initfs.cpio has no apps/{probe}; build the Stage 1 image first")
-        if f"@{probe}\n".encode() not in cpio:
-            sys.exit(f"initfs.cpio has no @{probe} manifest; mutual IPC grant missing")
-    names = home_grid.apps(cpio)
-    for probe in ("indigo-core", "indigo-net"):
-        if probe not in names:
-            sys.exit(f"Home grid does not list {probe}: {names}")
+    cpio = guest.require_image(image_arg, apps=("indigo-core", "indigo-net"), require_ipc=True, violet_dir=VIOLET)
+    log_path = ROOT / "stage1-guest.log"
     with tempfile.TemporaryDirectory() as tmp:
         image = Path(tmp) / "image"
-        image.mkdir()
-        for name in ("qemu64.bin", "qemu64.json", "initfs.cpio"):
-            (image / name).symlink_to((image_arg / name).resolve())
-        os.environ["VIOLET_ARCH"] = "aarch64"
-        os.environ["INDIGO_STAGE1_LOG"] = str(ROOT / "stage1-guest.log")
-        run.IMAGES["aarch64"] = image
-        viewer = Path(tmp) / "input.py"
-        viewer.write_text(home_grid.viewer(SCRIPT, cpio))
-        viewer.chmod(0o755)
-        rc = run.main(str(viewer))
+        guest.stage_image(image_arg, image, fresh_disk=False)
+        rc = guest.run_viewer(image, cpio, SCRIPT, env={"VIOLET_ARCH": "aarch64", "INDIGO_STAGE1_LOG": str(log_path)}, retries=1)
     if rc != 0:
         sys.exit(f"run.main returned {rc}")
-    print(f"guest log verified: {ROOT / 'stage1-guest.log'}")
+    print(f"guest log verified: {log_path}")
 
 
 if __name__ == "__main__":

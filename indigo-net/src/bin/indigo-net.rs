@@ -944,6 +944,23 @@ mod stage2_cp3 {
         println!(
             "indigo-net: egress_guard_selftest blocked={blocked_count} loopback=blocked private=blocked linklocal=blocked public_allowed=true standin_allowed={standin_allowed}"
         );
+        #[cfg(feature = "e2e-proof")]
+        {
+            // E2E: planted loopback / link-local targets must be refused before
+            // any connect attempt (no socket is opened for these).
+            for target in ["127.0.0.1", "169.254.169.254"] {
+                let ip: IpAddr = match target.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => return fail(E_BLOCKED, "planted egress target parse"),
+                };
+                match block_reason(ip) {
+                    Some(reason) => println!(
+                        "indigo-net: egress_blocked target={target} resolved={ip} reason={reason} connect_attempted=false"
+                    ),
+                    None => return fail(E_BLOCKED, "egress guard allowed a planted target"),
+                }
+            }
+        }
 
         // CP3 homeserver target: pinned host, or the test-config host under
         // the test-homeserver feature (matrix.org is always rejected).
@@ -1008,8 +1025,12 @@ mod stage2_cp3 {
                     };
                     msg.body.zeroize();
                     let allowed = policy::is_allowed_cp3_path(parsed.method, &parsed.path)
-                        || (cfg!(feature = "cp4-proof")
-                            && policy::is_allowed_cp4_sync_target(parsed.method, &parsed.path));
+                        || ((cfg!(feature = "cp4-proof") || cfg!(feature = "e2e-proof"))
+                            && policy::is_allowed_cp4_sync_target(parsed.method, &parsed.path))
+                        || (cfg!(feature = "e2e-proof")
+                            && cfg.room_id.as_deref().is_some_and(|room| {
+                                policy::is_allowed_e2e_send_target(parsed.method, &parsed.path, room)
+                            }));
                     if !allowed {
                         return fail(E_FRAME, "cp3/cp4 path allow-list rejected");
                     }
@@ -1045,7 +1066,14 @@ mod stage2_cp3 {
                             out.zeroize();
                             ok.body.zeroize();
                             let mut parsed = parsed;
-                            let logged_path = parsed.path.clone();
+                            // Room-send paths carry the throwaway room id and
+                            // txn id; log the shape only, never those ids.
+                            let logged_path = if parsed.path.contains("/send/") {
+                                "/_matrix/client/v3/rooms/<redacted>/send/m.room.encrypted/<redacted>"
+                                    .to_string()
+                            } else {
+                                parsed.path.clone()
+                            };
                             parsed.auth.zeroize();
                             parsed.payload.zeroize();
                             if wrote.is_err() {

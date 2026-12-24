@@ -381,6 +381,29 @@ impl CoreMachine {
         Ok(EncryptMeta { hides_plaintext, session_id_fingerprint: fingerprint })
     }
 
+    /// Encrypt a room message body on the room's outbound Megolm session and
+    /// return the `m.room.encrypted` event content JSON plus whether the
+    /// ciphertext hides the plaintext. The plaintext is never logged; the
+    /// returned JSON is meant to be sent as the bounded room-message body
+    /// (and persisted only inside the encrypted outbox/transcript store).
+    pub async fn encrypt_room_content(
+        &self,
+        room_id: &RoomId,
+        text: &str,
+    ) -> Result<(Value, bool), MachineError> {
+        let content = AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(text));
+        let encrypted = self
+            .machine
+            .encrypt_room_event(room_id, content)
+            .await
+            .map_err(|_| MachineError::Crypto("encrypt_room_event"))?;
+        let json = encrypted.content.json().get();
+        let hides_plaintext = !json.contains(text);
+        let value: Value =
+            serde_json::from_str(json).map_err(|_| MachineError::Serialization("encrypted_json"))?;
+        Ok((value, hides_plaintext))
+    }
+
     pub fn user_id(&self) -> &UserId {
         self.machine.user_id()
     }

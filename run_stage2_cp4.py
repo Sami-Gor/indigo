@@ -37,49 +37,10 @@ sys.path.insert(0, str(VIOLET / "image/packages"))
 sys.path.insert(0, str(VIOLET / "targets/qemu"))
 import home_grid  # noqa: E402
 import run  # noqa: E402
+sys.path.insert(0, str(ROOT / "tools" / "e2e"))
+import guest  # noqa: E402
 
-COMMON = r"""#!/usr/bin/env python3
-import json, mmap, os, re, struct, sys, time
-ram = open(sys.argv[1], "r+b")
-log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
-LOG_OUT = os.environ.get("INDIGO_CP4_LOG", "")
-
-def text():
-    n = struct.unpack_from("<I", log, 4)[0]
-    data = bytes(log[8:4096])
-    if n <= len(data):
-        return data[:n].decode(errors="replace")
-    s = n % len(data)
-    return (data[s:] + data[:s]).decode(errors="replace")
-seen = ""
-def everything():
-    global seen
-    t = text()
-    for k in range(min(len(seen), len(t)), 0, -1):
-        if seen.endswith(t[:k]):
-            seen += t[k:]
-            return seen
-    seen += t
-    return seen
-def fail(why):
-    print("indigo stage2 cp4 test failed:", why, "\n--- log tail ---\n" + everything()[-12000:], file=sys.stderr)
-    if LOG_OUT:
-        open(LOG_OUT, "w", encoding="utf-8").write(everything())
-    sys.exit(1)
-def until(what, check, timeout=30.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(0.05)
-    fail(what)
-def tap(x, y):
-    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]) + bytes(6))
-    time.sleep(.10)
-
-until("Open Runtime ready", lambda: "[open] ready" in everything(), 120)
-until("Home shows", lambda: "home: shown" in everything(), 120)
-time.sleep(1.0)
+COMMON = guest.viewer_prelude("indigo stage2 cp4 test failed:", "INDIGO_CP4_LOG", tail=12000) + r"""
 start = len(everything())
 n_before = home_shown()
 open_icon("indigo-net")
@@ -173,76 +134,30 @@ def parse_file_lines(log_text, prefix):
     return out
 
 
-def scan_log(path, needles):
-    text = path.read_text(encoding="utf-8", errors="replace")
-    hits = []
-    for label, needle in needles:
-        if needle and needle in text:
-            hits.append(label)
-    return hits
+scan_log = guest.scan_log
+
 
 
 def main():
     image_arg = Path(sys.argv[1]) if len(sys.argv) > 1 else IMAGE
-    if not (image_arg / "qemu64.json").exists():
-        sys.exit(f"missing AArch64 image at {image_arg}")
-    cpio = (image_arg / "initfs.cpio").read_bytes()
-    for probe in ("indigo-core", "indigo-net"):
-        if f"apps/{probe}".encode() not in cpio:
-            sys.exit(f"initfs.cpio has no apps/{probe}; build the CP4 image first")
-        if f"@{probe}\n".encode() not in cpio:
-            sys.exit(f"initfs.cpio has no @{probe} manifest; mutual IPC grant missing")
-    if b"etc/indigo/test-config.json" not in cpio:
-        sys.exit("initfs.cpio has no etc/indigo/test-config.json; package the CP4 image first")
-    names = home_grid.apps(cpio)
-    for probe in ("indigo-core", "indigo-net"):
-        if probe not in names:
-            sys.exit(f"Home grid does not list {probe}: {names}")
+    cpio = guest.require_image(image_arg, apps=("indigo-core", "indigo-net"), require_ipc=True,
+                               marker="etc/indigo/test-config.json", violet_dir=VIOLET)
     mapping = STATE / "mapping.json"
     config_path = STATE / "test-config.json"
     if not mapping.exists() or not config_path.exists():
         sys.exit(f"missing test homeserver state under {STATE}; run scripts/test-homeserver-start.sh and scripts/test-homeserver-test-config.py")
-    os.environ["VIOLET_NET_HOSTS"] = mapping.read_text().strip()
+    net_hosts = mapping.read_text().strip()
     cfg = json.loads(config_path.read_text())
-
-    PERSIST.mkdir(parents=True, exist_ok=True)
-    for name in ("qemu64.bin", "qemu64.json", "initfs.cpio"):
-        link = PERSIST / name
-        if link.is_symlink() or link.exists():
-            link.unlink()
-        link.symlink_to((image_arg / name).resolve())
-    # Fresh disk for boot 1; the same disk file is reused for boot 2.
-    for name in ("stopwatch.disk", "stopwatch.disk.rootkey", "stopwatch.disk.packages"):
-        p = PERSIST / name
-        if p.exists():
-            p.unlink()
+    guest.stage_image(image_arg, PERSIST, fresh_disk=True)
 
     logs = {}
     for boot in (1, 2):
-        with tempfile.TemporaryDirectory() as tmp:
-            os.environ["VIOLET_ARCH"] = "aarch64"
-            log_path = ROOT / f"stage2-cp4-boot{boot}-guest.log"
-            if log_path.exists():
-                log_path.unlink()
-            os.environ["INDIGO_CP4_LOG"] = str(log_path)
-            run.IMAGES["aarch64"] = PERSIST
-            viewer = Path(tmp) / "input.py"
-            viewer.write_text(home_grid.viewer(BOOT_SCRIPT.replace("__BOOT__", str(boot)), cpio))
-            viewer.chmod(0o755)
-            disk_marker = str(PERSIST / "stopwatch.disk")
-            subprocess.run(["pkill", "-f", disk_marker], capture_output=True)
-            time.sleep(1.0)
-            rc = None
-            for attempt in range(4):
-                try:
-                    rc = run.main(str(viewer))
-                    break
-                except Exception as exc:  # transient QEMU launch/teardown race
-                    print(f"transient QEMU launch error on boot {boot} (attempt {attempt + 1}): {exc}", file=sys.stderr)
-                    subprocess.run(["pkill", "-f", disk_marker], capture_output=True)
-                    time.sleep(3.0)
-            if rc is None:
-                sys.exit(f"QEMU failed to launch on boot {boot}")
+        log_path = ROOT / f"stage2-cp4-boot{boot}-guest.log"
+        if log_path.exists():
+            log_path.unlink()
+        rc = guest.run_viewer(PERSIST, cpio, BOOT_SCRIPT.replace("__BOOT__", str(boot)),
+                              env={"VIOLET_ARCH": "aarch64", "INDIGO_CP4_LOG": str(log_path),
+                                   "VIOLET_NET_HOSTS": net_hosts}, retries=4)
         if rc != 0:
             sys.exit(f"run.main returned {rc} on boot {boot}")
         logs[boot] = log_path
