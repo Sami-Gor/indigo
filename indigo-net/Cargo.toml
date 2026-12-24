@@ -42,3 +42,7 @@ cp4-proof = []
 # Test-only: read /etc/indigo/test-config.json for hostname + CA path and
 # trust that CA alongside embedded webpki roots. Off by default.
 test-homeserver = []
+# Stage 3 E2E QEMU-only: adds the bounded room-send target for the configured
+# throwaway test room (m.room.encrypted PUT only) and the planted loopback /
+# link-local egress denials. Off by default; never enabled in release builds.
+e2e-proof = []

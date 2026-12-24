@@ -61,6 +61,9 @@ pub struct HomeserverConfig {
     /// Guest path of a CA bundle to trust in addition to webpki-roots (only
     /// ever set under `test-homeserver`).
     pub ca_cert: Option<String>,
+    /// Throwaway test room id from the test config (used only by the
+    /// `e2e-proof` bounded room-send allow-list; never logged).
+    pub room_id: Option<String>,
 }
 
 /// True when `host` is `matrix.org` / a subdomain, a localhost name, or a
@@ -124,7 +127,16 @@ pub fn parse_config_json(bytes: &mut Vec<u8>) -> Result<HomeserverConfig, Config
         }
         None => Some(DEFAULT_CA_PATH.to_string()),
     };
-    Ok(HomeserverConfig { hostname, ca_cert })
+    let room_id = match value.get("room_id").and_then(|v| v.as_str()) {
+        Some(r) => {
+            if r.len() < 2 || r.len() > 255 || !r.starts_with('!') {
+                return Err(ConfigError::MissingField);
+            }
+            Some(r.to_string())
+        }
+        None => None,
+    };
+    Ok(HomeserverConfig { hostname, ca_cert, room_id })
 }
 
 /// Load `/etc/indigo/test-config.json` (bounded, wiped after parse). Only
@@ -147,7 +159,7 @@ pub fn homeserver_config() -> Result<HomeserverConfig, ConfigError> {
     }
     #[cfg(not(feature = "test-homeserver"))]
     {
-        Ok(HomeserverConfig { hostname: PINNED_HOMESERVER.to_string(), ca_cert: None })
+        Ok(HomeserverConfig { hostname: PINNED_HOMESERVER.to_string(), ca_cert: None, room_id: None })
     }
 }
 

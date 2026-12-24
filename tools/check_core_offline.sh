@@ -165,6 +165,13 @@ scan_binary() {
 
 scan_binary indigo-core/src/bin/indigo-core.rs
 
+# Every other binary source under indigo-core/src/bin is scanned with the same
+# zero-exception library rules (the e2e-proof journey app has no network API).
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    scan_library "$f"
+done < <(find indigo-core/src/bin -type f -name '*.rs' ! -path 'indigo-core/src/bin/indigo-core.rs' | sort)
+
 if [ "$fail" -ne 0 ]; then
     echo "core offline: FAIL"
     exit 1
