@@ -1,0 +1,107 @@
+# Stage 3 Emulator Gate Results (Gates 3A, 3B, 3E, 3C layout only)
+
+- **Date:** 2026-12-24
+- **Host:** Apple Silicon Mac (arm64), macOS; QEMU `qemu-system-aarch64` 11.2.0 (HVF/TCG),
+  Xcode CLT, Python 3.9/3.11, cmake/ninja/dtc/sdl2 installed.
+- **VioletOS:** public `Immortal-Protocols/VioletOS` pin
+  `262b9f2ac2a462dc34b758f72cc566b5e422dd0c` (cloned fresh to `~/violetos`);
+  `make qemu-image` built the AArch64 image (developer image); the viewer built and
+  `make emulator` launched under HVF.
+- **Indigo:** public `Sami-Gor/indigo` at `7e2fe361735298bf3807032a3cdfc353cb157f60`
+  (cloned fresh to `~/indigo-public`).
+- **Scope:** emulator only. **No Stage 3 gate is marked closed from these emulator
+  results.** Gate 3D (real Wi-Fi/WPA3, captive portals, radio, battery, USB
+  Diagnostics) and full Gate 3C touch/display/frame-budget sign-off require a
+  physical handset and were not run.
+
+## How these were run
+
+1. Built the VioletOS AArch64 image at the pin and booted it in QEMU (headless
+   harness + one `make emulator` launch under HVF).
+2. Built Indigo from the public repo with the QEMU-only feature recipe:
+   - Stage 1 image: `scripts/build-stage1-aarch64.sh` + `scripts/package-stage1-aarch64.sh`
+     (indigo-core + indigo-net on Home), then `run_stage1.py` (QEMU AArch64) — **passed**.
+   - Stage 2 CP2 image: `scripts/build-stage2-cp2-aarch64.sh` +
+     `scripts/package-stage2-cp2-aarch64.sh`, then `run_stage2_cp2.py` (two boots,
+     Home-launched `indigo-core`, real SIGKILL crash loop) — **passed**.
+3. For the Stage 3 criteria not covered by those Stage 2 harnesses, a **scratch,
+   uncommitted** in-guest probe (`/tmp/stage3-gate-probe.rs`, removed from the
+   checkout after building) was compiled against the public `indigo-core` crate,
+   packaged as the Home-launched `indigo-core` app, and driven by a scratch viewer
+   (`/tmp/run_stage3_gate.py`). It exercised the public `protocol`, `store`, `guard`
+   APIs inside the real VioletOS AArch64 guest and printed
+   `stage3-gate: <id> result=PASS|FAIL|BLOCKED` lines.
+4. Host test suites (supporting evidence only, **not** emulator results):
+   `cargo test --locked -p indigo-core` → **97 passed** (includes the new
+   `send_seq_overflow_fails_closed` in-crate unit test for 3E-01);
+   `cargo test --locked -p indigo-net` → **37 passed** (the byte-identical
+   `protocol.rs` copy runs the same test).
+
+Saved guest logs: `~/indigo-public/stage1-guest.log`,
+`~/indigo-public/stage2-cp2-boot1-guest.log`,
+`~/indigo-public/stage2-cp2-boot2-guest.log`,
+`~/indigo-public/stage3-emulator-gate-guest.log`.
+
+## Gate 3A — Device Execution & Isolation (QEMU)
+
+| ID | Check | Result | Evidence / notes |
+| --- | --- | --- | --- |
+| 3A-01 | Launch Indigo from Home; core + net both start (no Supervisor loop) | **PASS (emulator)** | `run_stage1.py`: Home launched `/apps/indigo-net` (pid 109) then `/apps/indigo-core` (pid 110); both ran and exited status 0; no Supervisor restart loop. |
+| 3A-02 | Runtime denial probes in indigo-core return EACCES (13) / exit 60 | **PASS (emulator)** | Stage 1 + CP2 + scratch probe logs: `indigo-core: network_denied=true tcp_errno=13 udp_errno=13 tcp6_errno=13 udp6_errno=13 expected=EACCES`; scratch probe measured `tcp4=13 udp4=13 tcp6=13 udp6=13`. The exit-60 failure path was not triggered because all probes were denied. |
+| 3A-03 | Duplicate IPC frame → `ProtocolError::Replay`; last_seq not advanced | **PASS (emulator)** | In-guest probe: first `session_seq=1` PING accepted; duplicate `session_seq=1` rejected `Replay{last:1,got:1}`; next `session_seq=2` still accepted (counter not advanced). |
+| 3A-04 | Out-of-order/stale IPC frame → `ProtocolError::Replay`; last_seq not advanced | **PASS (emulator)** | In-guest probe: `session_seq=5` accepted; stale `session_seq=3` rejected `Replay{last:5,got:3}`; `session_seq=6` still accepted. |
+| 3A-05 | Abort in-flight frame; `Reassembler::reset` wipes buffer | **PASS (emulator; heap wipe asserted by host tests)** | In-guest probe: multi-chunk `HTTP_RESPONSE` left 16,364 bytes buffered; `reset()` cleared partial state (`is_reassembling=false`, `buffered_len=0`); next valid message accepted. The actual zeroing of the buffer is asserted by host unit tests (`protocol::tests::partial_reset_wipes_buffer_net`, `ipc_http::tests::partial_reset_wipes_buffer`); the public API does not expose buffer contents to the guest probe. |
+| 3A-06 | Isolation: core has no `Cap::Net`, net owns network, egress guard | **PASS (emulator)** | Stage 1 log: `indigo-net: capability_net=present`, `egress_guard_selftest blocked=14 loopback=blocked private=blocked linklocal=blocked`, `egress_blocked` for 127.0.0.1 / 10.0.0.1 / 169.254.169.254 / localhost; `indigo-core: capability_net=absent`, `[open] policy: indigo-core (pid 110) may not use net`; `ipc_connected=true ... cap_net=false`; TLS 1.3 proxy to `/_matrix/client/versions` returned 200. |
+
+## Gate 3B — Persistence & Crash-Consistency (QEMU)
+
+| ID | Check | Result | Evidence / notes |
+| --- | --- | --- | --- |
+| 3B-01 | Save session, power-cycle, confirm epoch match | **PASS (emulator; QEMU reboot, not Power-sheet tap)** | CP2 `run_stage2_cp2.py` two-boot proof: boot 1 ended with `session-epoch` sha256 = sha256("1") and `session.enc` (1109 B); boot 2 pre-open digests identical; after restore `session-epoch` sha256 = sha256("2"), `session.enc` rewritten (1102 B), `boot2_verify store_open=ok session_restore=ok identity_match=true ... megolm_usable=true`. Scratch probe also observed epoch 0→1→2 across `load_session` calls. Reboot was QEMU teardown/boot, not an on-screen Power-sheet tap. |
+| 3B-02 | Hard-reset right after `session.enc` rename; record ahead of epoch, never behind | **PASS (emulator; simulated state + SIGKILL loop)** | Scratch probe constructed the post-rename/pre-epoch state (`session.enc` epoch ahead of `session-epoch`): next `load_session` succeeded and epoch advanced to 2. CP2 boot 1 additionally survived 5 real SIGKILLs mid-write (`crash_recover idx=1..5 store_open=ok db_integrity=ok ... disk_plaintext_hits=0`). Exact QEMU hard-reset at the instant of rename was not used. |
+| 3B-03 | Swap in older `session.enc` with newer epoch → `session_rollback` fail | **PASS (emulator)** | In-guest probe: saved epoch-1 `session.enc`, advanced epoch file to 2, restored old `session.enc`; `load_session` returned `StoreError::Corrupt("session_rollback")`. |
+| 3B-04 | Corrupt `session.enc` (0-byte) → clean error | **PASS (emulator)** | In-guest probe: empty `session.enc` → `Err(StoreError::Unlock("tampered_session"))`, `E_STORE_UNLOCK`, no panic. |
+| 3B-05 | Corrupt `session.enc` (truncated) → clean error | **PASS (emulator)** | In-guest probe: 25-byte truncated `session.enc` → `Err(StoreError::Unlock("tampered_session"))`, `E_STORE_UNLOCK`, no panic. |
+| 3B-06 | Corrupt `session-epoch` (0-byte / truncated) → clean error | **PASS (emulator)** | In-guest probe: 0-byte `session-epoch` → `Corrupt("session_epoch_parse")`; invalid/truncated `"12x"` → `Corrupt("session_epoch_parse")`; clean errors, no panic. |
+
+## Gate 3E — Adversarial Fault Matrix (QEMU)
+
+| ID | Check | Result | Evidence / notes |
+| --- | --- | --- | --- |
+| 3E-01 | Seed `session_seq` at `u32::MAX-1`, send 2 frames; overflow fail-closed | **PASS (in-crate unit test)** | `#[cfg(test)]`-only seam `SendSeq::from_raw_for_test(u32::MAX - 1)` (no Cargo feature; private counter, no public/release constructor) drives `stamp()` to `u32::MAX` and a second `stamp()` returns `ProtocolError::SeqOverflow` while the counter stays `u32::MAX` (no wrap to 0/1). Asserted by `protocol::tests::send_seq_overflow_fails_closed`. The emulator cannot seed this boundary through the public API by design; the seam is absent from the release binary. |
+| 3E-02 | 0-byte frame → framing reject + reset | **PASS (emulator)** | In-guest probe: empty input rejected (`ProtocolError::Io`); a malformed/mismatched frame pushed mid-reassembly returned `MessageMismatch` and reset partial state (`is_reassembling=false`, `buffered_len=0`). |
+| 3E-03 | 19-byte frame → framing reject + reset | **PASS (emulator)** | In-guest probe: 19-byte frame (outer length 19 < 20-byte header) rejected `ProtocolError::Malformed`. |
+| 3E-04 | Oversized frame → reject before allocation + reset | **PASS (emulator)** | In-guest probe: outer length `MAX_FRAME_PAYLOAD+1` rejected `ProtocolError::FrameTooLarge`; oversized `total_len` rejected `ProtocolError::TotalLenTooLarge`; reassembler left clean. |
+| 3E-05 | Memory pressure with a heavy open app mid-sync → atomic or clean rollback, zero corruption | **BLOCKED / NOT TESTED** | No Stage 3 mid-sync flow or interactive heavy-app harness exists in this image/build; requires a manual/interactive emulator session or handset. |
+| 3E-06 | Rapid relaunch → single-instance lock | **PASS (emulator; same-process + crash/reboot reclaim)** | In-guest probe: first `guard::acquire` ok; second acquire while held returned `E_STORE_BUSY`; reacquire after release ok. CP2 emulator runs also showed guard held, 5× SIGKILL stale same-boot reclaim, and stale-boot reclaim across reboot (`boot2_stale_lock ... reason=different_boot`, `boot2_guard_reclaim code=ok`). A tap-speed app relaunch loop was not separately run. |
+
+## Gate 3C — Layout Only: Compositor & UI Baseline (QEMU)
+
+`indigo-ui` is an empty crate shell (`indigo-ui/src/lib.rs` only defines
+`SHELL_STAGE = "stage0-shell"`; no UI implementation exists in this build), so
+there are no Indigo pixels, touch targets, keyboard surfaces, or text layout to
+inspect on the emulator.
+
+| ID | Check | Result | Evidence / notes |
+| --- | --- | --- | --- |
+| 3C-01 | No Indigo pixels in top 32-row Violet System band | **BLOCKED — no Indigo UI to render** | Requires an Indigo UI implementation; not testable on this build. |
+| 3C-02 | Basic touch targets | **BLOCKED — no Indigo UI** | Needs UI implementation; final touch sign-off needs a handset. |
+| 3C-03 | Keyboard occlusion | **BLOCKED — no Indigo UI** | Needs UI implementation; final sign-off needs a handset. |
+| 3C-04 | Text wrapping | **BLOCKED — no Indigo UI** | Needs UI implementation. |
+| 3C-05 | Extreme strings (empty, 10k chars, RTL/emoji) → no layout crash | **BLOCKED — no Indigo UI** | Needs UI implementation. |
+
+Real touch/display/frame-budget sign-off for Gate 3C still requires a handset.
+
+## Status Summary
+
+- **Gate 3A:** 3A-01, 3A-02, 3A-03, 3A-04, 3A-05, 3A-06 observed PASS on the
+  VioletOS AArch64 emulator (with the 3A-05 heap-wipe caveat above).
+- **Gate 3B:** 3B-01 … 3B-06 observed PASS on the emulator (with the 3B-01/3B-02
+  harness caveats above).
+- **Gate 3E:** 3E-01 in-crate unit PASS, 3E-02, 3E-03, 3E-04, 3E-06 observed
+  PASS; **3E-05 is NOT VERIFIED / BLOCKED** on this build.
+- **Gate 3C (layout):** **all items BLOCKED — no Indigo UI implementation exists**
+  in this build; full 3C sign-off needs a handset.
+- **Gate 3D:** not run — requires a handset.
+
+These are emulator observations only and **do not close any Stage 3 gate**.

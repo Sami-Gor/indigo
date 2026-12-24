@@ -90,6 +90,20 @@ impl SendSeq {
     }
 }
 
+/// Test-only seam for the overflow boundary. The counter stays private and
+/// this exists only for the crate's own tests: no Cargo feature, no public or
+/// release surface.
+#[cfg(test)]
+impl SendSeq {
+    pub(crate) fn from_raw_for_test(seq: u32) -> Self {
+        Self { next: seq }
+    }
+
+    pub(crate) fn raw(&self) -> u32 {
+        self.next
+    }
+}
+
 // Core -> net message types.
 pub const MSG_HTTP_REQUEST: u8 = 0x10;
 pub const MSG_SYNC_START: u8 = 0x11;
@@ -1462,5 +1476,16 @@ mod tests {
         let f3 = read_frame(&mut Cursor::new(frames[2].clone())).unwrap();
         assert_eq!(f3.header.session_seq, 3);
         assert_eq!(r.push_frame(f3), Err(ProtocolError::Replay { last: 5, got: 3 }));
+    }
+
+    #[test]
+    fn send_seq_overflow_fails_closed() {
+        let mut s = SendSeq::from_raw_for_test(u32::MAX - 1);
+        assert!(s.stamp().is_ok()); // reaches u32::MAX
+        assert_eq!(s.raw(), u32::MAX);
+        let err = s.stamp().unwrap_err(); // must fail closed
+        assert_eq!(err, ProtocolError::SeqOverflow);
+        // Must NOT wrap to 0 or 1.
+        assert_eq!(s.raw(), u32::MAX);
     }
 }
