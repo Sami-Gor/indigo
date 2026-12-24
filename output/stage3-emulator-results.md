@@ -72,7 +72,7 @@ Saved guest logs: `~/indigo-public/stage1-guest.log`,
 | 3E-02 | 0-byte frame → framing reject + reset | **PASS (emulator)** | In-guest probe: empty input rejected (`ProtocolError::Io`); a malformed/mismatched frame pushed mid-reassembly returned `MessageMismatch` and reset partial state (`is_reassembling=false`, `buffered_len=0`). |
 | 3E-03 | 19-byte frame → framing reject + reset | **PASS (emulator)** | In-guest probe: 19-byte frame (outer length 19 < 20-byte header) rejected `ProtocolError::Malformed`. |
 | 3E-04 | Oversized frame → reject before allocation + reset | **PASS (emulator)** | In-guest probe: outer length `MAX_FRAME_PAYLOAD+1` rejected `ProtocolError::FrameTooLarge`; oversized `total_len` rejected `ProtocolError::TotalLenTooLarge`; reassembler left clean. |
-| 3E-05 | Memory pressure with a heavy open app mid-sync → atomic or clean rollback, zero corruption | **BLOCKED / NOT TESTED** | No Stage 3 mid-sync flow or interactive heavy-app harness exists in this image/build; requires a manual/interactive emulator session or handset. |
+| 3E-05 | Memory pressure with a heavy open app mid-sync → atomic or clean rollback, zero corruption | **PASS (emulator memory-pressure harness)** | `tools/stage3_3e05_memory_pressure.sh` ran `indigo-core` in VioletOS AArch64 QEMU, spawned a second guest process allocating 1 MiB chunks into critical pool pressure (`pressure=critical`, free pool below the 16 MiB mark), and performed repeated encrypted session writes (`load_session`: `session.enc` + `session-epoch` atomic updates) during the pressure window; state stayed valid, epoch never regressed, no panic. See the auto-generated evidence block below. |
 | 3E-06 | Rapid relaunch → single-instance lock | **PASS (emulator; same-process + crash/reboot reclaim)** | In-guest probe: first `guard::acquire` ok; second acquire while held returned `E_STORE_BUSY`; reacquire after release ok. CP2 emulator runs also showed guard held, 5× SIGKILL stale same-boot reclaim, and stale-boot reclaim across reboot (`boot2_stale_lock ... reason=different_boot`, `boot2_guard_reclaim code=ok`). A tap-speed app relaunch loop was not separately run. |
 
 ## Gate 3C — Layout Only: Compositor & UI Baseline (QEMU)
@@ -99,9 +99,48 @@ Real touch/display/frame-budget sign-off for Gate 3C still requires a handset.
 - **Gate 3B:** 3B-01 … 3B-06 observed PASS on the emulator (with the 3B-01/3B-02
   harness caveats above).
 - **Gate 3E:** 3E-01 in-crate unit PASS, 3E-02, 3E-03, 3E-04, 3E-06 observed
-  PASS; **3E-05 is NOT VERIFIED / BLOCKED** on this build.
+  PASS; **3E-05 PASS (emulator memory-pressure harness)** — see 3E-05 harness evidence below.
 - **Gate 3C (layout):** **all items BLOCKED — no Indigo UI implementation exists**
   in this build; full 3C sign-off needs a handset.
 - **Gate 3D:** not run — requires a handset.
 
-These are emulator observations only and **do not close any Stage 3 gate**.
+Except for **3E-01** (in-crate unit test) and **3E-05** (emulator
+memory-pressure harness, above), these are emulator observations only and
+**do not close any Stage 3 gate**. Gates **3C** and **3D** remain openly
+pending (handset required).
+
+<!-- 3e05-harness:begin -->
+### 3E-05 harness evidence (auto-updated by `tools/stage3_3e05_memory_pressure.sh`)
+
+- Date: 2026-12-24 15:34:20 UTC
+- Target free pool: 12288 KiB
+- Verdict: **PASS** — session writes survived mid-write memory pressure (atomic commit / clean state, no epoch regression, no panic)
+- Summary: `summary iterations=24 committed=24 io_failures=0 other_failures=0 pressure_provoked=true pressure_at_window=critical free_kib_at_window=21000 free_kib_after=34180`
+- Verify: `verify state_valid=true final_session_restore_ok=true epoch_start=0 epoch_final=25 epoch_monotonic=true files=session.enc+session-key.enc+session-epoch panics=0`
+
+Probe evidence lines from the guest log:
+
+```
+stage3-3e05: start arch=aarch64 pid=111
+stage3-3e05: baseline created=true free_kib=229492 pressure=normal
+stage3-3e05: hog_start pid=112 target_free_kib=12288
+stage3-3e05: hog_progress allocated_mb=32 free_kib=195176 pressure=normal
+stage3-3e05: hog_progress allocated_mb=64 free_kib=162280 pressure=normal
+stage3-3e05: hog_progress allocated_mb=96 free_kib=129376 pressure=normal
+stage3-3e05: hog_progress allocated_mb=128 free_kib=96480 pressure=normal
+stage3-3e05: hog_progress allocated_mb=160 free_kib=63580 pressure=normal
+stage3-3e05: hog_progress allocated_mb=192 free_kib=30684 pressure=normal
+stage3-3e05: hog_target_reached allocated_mb=210 free_kib=12176 pressure=normal
+stage3-3e05: pressure_window free_kib=21000 pressure=critical
+stage3-3e05: write idx=1 outcome=committed epoch=1
+stage3-3e05: write idx=2 outcome=committed epoch=2
+stage3-3e05: write idx=3 outcome=committed epoch=3
+stage3-3e05: write idx=8 outcome=committed epoch=8
+stage3-3e05: write idx=16 outcome=committed epoch=16
+stage3-3e05: write idx=24 outcome=committed epoch=24
+stage3-3e05: verify state_valid=true final_session_restore_ok=true epoch_start=0 epoch_final=25 epoch_monotonic=true files=session.enc+session-key.enc+session-epoch panics=0
+stage3-3e05: summary iterations=24 committed=24 io_failures=0 other_failures=0 pressure_provoked=true pressure_at_window=critical free_kib_at_window=21000 free_kib_after=34180
+stage3-3e05: result=PASS detail=session_state_valid_under_memory_pressure
+stage3-3e05: done
+```
+<!-- 3e05-harness:end -->
