@@ -92,6 +92,8 @@ jobs:
           exit 1
       - name: Check indigo-core stays offline
         run: bash tools/check_core_offline.sh
+      - name: indigo-ui tests (M1 band/render + M3 input hooks)
+        run: cargo test --locked -p indigo-ui
       - name: cargo test
         run: cargo test --workspace --locked
 
@@ -121,6 +123,7 @@ jobs:
         run: |
           cargo clippy --locked -p indigo-core --all-targets -- -D warnings
           cargo clippy --locked -p indigo-net  --all-targets -- -D warnings
+          cargo clippy --locked -p indigo-ui   --all-targets -- -D warnings
 
   violetos-test-unit:
     name: VioletOS make test-unit (ARM64 Linux)

@@ -1,5 +1,5 @@
 diff --git a/apps/open/home/src/edit.rs b/apps/open/home/src/edit.rs
-index 82786e5..3cc9821 100644
+index 82786e55..4efaf710 100644
 --- a/apps/open/home/src/edit.rs
 +++ b/apps/open/home/src/edit.rs
 @@ -626,7 +626,7 @@ pub fn on_home(name: &str) -> bool {
@@ -7,7 +7,7 @@ index 82786e5..3cc9821 100644
                  | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
                  | "abi64" | "sounds"
 -                | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue"
-+                | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue" | "indigo-core" | "indigo-net"
++                | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue" | "indigo-core" | "indigo-net" | "indigo-ui"
          );
      }
      matches!(
@@ -16,12 +16,12 @@ index 82786e5..3cc9821 100644
              | "bitchat"
              | "abi64" | "sounds"
 -            | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue"
-+            | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue" | "indigo-core" | "indigo-net"
++            | "ipc-net" | "ipc-crypto" | "ipc-eavesdrop" | "ipc-other" | "ipc-rogue" | "indigo-core" | "indigo-net" | "indigo-ui"
      )
  }
  pub fn protected(id: &str) -> bool {
 diff --git a/apps/open/home/src/ui.rs b/apps/open/home/src/ui.rs
-index a4faba2..33abec6 100644
+index a4faba28..651c8e9a 100644
 --- a/apps/open/home/src/ui.rs
 +++ b/apps/open/home/src/ui.rs
 @@ -223,9 +223,9 @@ pub fn apps(listing: &str) -> Vec<App> {
@@ -29,27 +29,27 @@ index a4faba2..33abec6 100644
      // Clean-boot Studio order: Missions (full-width black), Apps (store), Arcade, Settings,
      // followed by any other installed apps.
 -    const STUDIO_ORDER: [&str; 27] = ["ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
-+    const STUDIO_ORDER: [&str; 29] = ["indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
++    const STUDIO_ORDER: [&str; 30] = ["indigo-ui", "indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
          "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels", "community", "ladybird"];
 -    const CLASSIC_ORDER: [&str; 23] = ["ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-+    const CLASSIC_ORDER: [&str; 25] = ["indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
++    const CLASSIC_ORDER: [&str; 26] = ["indigo-ui", "indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"];
      let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
      for &name in order {
 diff --git a/targets/qemu/home_grid.py b/targets/qemu/home_grid.py
-index da65560..316fb04 100644
+index da655600..b5762b35 100644
 --- a/targets/qemu/home_grid.py
 +++ b/targets/qemu/home_grid.py
 @@ -1,10 +1,10 @@
  """Tap locations for the vertical Faceplate bento Home, in output pixels."""
  
 -ORDER = ["ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps",
-+ORDER = ["indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps",
++ORDER = ["indigo-ui", "indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue", "music", "locomo", "recorder", "calculator", "compass", "notes", "maps",
           "arcade", "chess", "meld", "health", "pixels",
           "violet-repos", "store", "settings", "community", "ladybird", "missions"]
  STUDIO_ORDER = [
 -    "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue",
-+    "indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue",
++    "indigo-ui", "indigo-net", "indigo-core", "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue",
      "missions", "store", "violet-repos", "arcade", "settings", "locomo", "music",
      "recorder", "compass", "calculator", "notes", "faceplate-notes", "health",
      "myviolet", "maps", "chess", "meld", "hypernova", "moonlander", "pixels",
@@ -57,14 +57,14 @@ index da65560..316fb04 100644
      "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
      "violet-repos", "settings", "missions", "abi64", "sounds",
      "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue",
-+    "indigo-core", "indigo-net",
++    "indigo-core", "indigo-net", "indigo-ui",
  }
  STUDIO_ON_HOME = {
      "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
      "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
      "myviolet", "bitchat", "abi64", "sounds",
      "ipc-net", "ipc-crypto", "ipc-eavesdrop", "ipc-other", "ipc-rogue",
-+    "indigo-core", "indigo-net",
++    "indigo-core", "indigo-net", "indigo-ui",
  }
  GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
  
