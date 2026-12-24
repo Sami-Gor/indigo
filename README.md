@@ -69,7 +69,8 @@ dependency at all.
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
 - **Open gates (not closed):** Stage 3 device execution, UI work, the Fogona
-  (Moto G Play 2024) handset gate, and the Moto G Pure handset gate.
+  (Moto G Play 2024) handset gate, and the Moto G Pure handset gate. Handset
+  verification is requested in [#6](https://github.com/Sami-Gor/indigo/issues/6).
 
 ### Licensing & Hygiene in Place
 
@@ -120,7 +121,8 @@ dependency at all.
 
 All verification is QEMU AArch64 only so far. Stage 3 device execution and UI
 work remain open; the Fogona (Moto G Play 2024) and Moto G Pure handset gates
-remain **OPEN**.
+remain **OPEN** — handset verification is requested in
+[#6](https://github.com/Sami-Gor/indigo/issues/6).
 
 ## Toolchain
 
