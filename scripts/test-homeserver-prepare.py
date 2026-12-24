@@ -94,48 +94,96 @@ def run_openssl(args):
     return result
 
 
-def make_certificates(state, name):
+def make_certificates(state, name, ca_cn="Indigo local test homeserver CA"):
+    """Create the throwaway local CA and server certificate (SAN DNS:name).
+
+    Validity is backdated (2020-01-01 to 2035-01-01 UTC) via `openssl ca`
+    so a guest whose wall clock starts at the VioletOS build/source epoch
+    (before SNTP sync) accepts the certificate instead of failing with
+    "certificate not valid yet"; the current date and the build epoch both
+    fall inside the window.
+    """
     ca_key = state / "ca-key.pem"
     ca_pem = state / "ca.pem"
     server_key = state / "server-key.pem"
     server_csr = state / "server.csr"
     server_ext = state / "server.ext"
     server_pem = state / "server.pem"
+    work = state / "ca-work"
+    if work.exists():
+        shutil.rmtree(str(work))
+    work.mkdir(mode=0o700)
+    (work / "newcerts").mkdir(mode=0o700)
+    (work / "index.txt").write_text("", encoding="utf-8")
+    (work / "serial").write_text("1000\n", encoding="utf-8")
+    ca_key_work = work / "ca.key"
+    ca_csr = work / "ca.csr"
+    ca_pem_work = work / "ca.pem"
+    ca_cnf = work / "ca.cnf"
+    write_private(ca_cnf, (
+        "[ca]\n"
+        "default_ca = CA_default\n"
+        "[CA_default]\n"
+        "dir = %s\n"
+        "database = $dir/index.txt\n"
+        "serial = $dir/serial\n"
+        "new_certs_dir = $dir/newcerts\n"
+        "certificate = $dir/ca.pem\n"
+        "private_key = $dir/ca.key\n"
+        "default_md = sha256\n"
+        "policy = policy_any\n"
+        "unique_subject = no\n"
+        "[policy_any]\n"
+        "commonName = supplied\n"
+        "[ca_ext]\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier = hash\n"
+        "authorityKeyIdentifier = keyid:always\n"
+    ) % work, 0o600)
+    startdate = "20200101000000Z"
+    enddate = "20350101000000Z"
 
-    run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key)])
+    run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(ca_key_work)])
+    os.chmod(str(ca_key_work), 0o600)
+    run_openssl(["req", "-new", "-sha256", "-key", str(ca_key_work),
+                 "-subj", "/CN=" + ca_cn, "-out", str(ca_csr)])
+    run_openssl(["ca", "-batch", "-selfsign", "-config", str(ca_cnf),
+                 "-keyfile", str(ca_key_work), "-in", str(ca_csr),
+                 "-out", str(ca_pem_work),
+                 "-startdate", startdate, "-enddate", enddate,
+                 "-extensions", "ca_ext"])
+    os.chmod(str(ca_pem_work), 0o644)
+    shutil.copyfile(str(ca_key_work), str(ca_key))
     os.chmod(str(ca_key), 0o600)
-    run_openssl([
-        "req", "-x509", "-new", "-sha256", "-key", str(ca_key), "-days", "3650",
-        "-subj", "/CN=Indigo local test homeserver CA",
-        "-addext", "basicConstraints=critical,CA:TRUE",
-        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-        "-out", str(ca_pem),
-    ])
+    shutil.copyfile(str(ca_pem_work), str(ca_pem))
     os.chmod(str(ca_pem), 0o644)
 
     run_openssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(server_key)])
     os.chmod(str(server_key), 0o600)
-    run_openssl(["req", "-new", "-key", str(server_key), "-subj", "/CN=" + name, "-out", str(server_csr)])
+    run_openssl(["req", "-new", "-sha256", "-key", str(server_key), "-subj", "/CN=" + name, "-out", str(server_csr)])
     write_private(server_ext, (
         "subjectAltName=DNS:%s\n"
         "basicConstraints=CA:FALSE\n"
         "keyUsage=critical,digitalSignature,keyEncipherment\n"
-        "extendedKeyUsage=serverAuth\n" % name
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n" % name
     ), 0o600)
+    (work / "serial").write_text("1001\n", encoding="utf-8")
     # SHA-256 explicitly: LibreSSL may sign ECDSA with SHA-1 otherwise.
-    run_openssl([
-        "x509", "-req", "-sha256", "-in", str(server_csr),
-        "-CA", str(ca_pem), "-CAkey", str(ca_key), "-CAcreateserial",
-        "-days", "825", "-extfile", str(server_ext), "-out", str(server_pem),
-    ])
+    run_openssl(["ca", "-batch", "-config", str(ca_cnf),
+                 "-in", str(server_csr), "-out", str(server_pem),
+                 "-startdate", startdate, "-enddate", enddate,
+                 "-extfile", str(server_ext)])
     os.chmod(str(server_pem), 0o644)
-    for leftover in (server_csr, server_ext, state / "ca.srl"):
+    for leftover in (server_csr, server_ext):
         try:
             leftover.unlink()
         except OSError:
             pass
+    shutil.rmtree(str(work), ignore_errors=True)
     return ca_pem, server_pem, server_key
-
 
 def q(value):
     return json.dumps(str(value))

@@ -85,7 +85,8 @@ dependency at all.
   `tools/scan_secrets.sh`, docs, `xtask`, and `cargo audit`.
 - [SECURITY.md](SECURITY.md): private vulnerability reporting via GitHub
   Security Advisories; no fixed response-time SLA.
-- CI gates: ARM64 clippy `--all-targets -- -D warnings`, public-hygiene, and
+- CI gates: ARM64 clippy `--all-targets -- -D warnings`, public-hygiene,
+  Stage 3 E2E (`.github/workflows/stage3-e2e.yml`), and
   secret-scan (gitleaks).
 
 ### Stage progression
@@ -126,7 +127,14 @@ dependency at all.
   Gate 3C **layout/input verified on emulator** (3C-01..05, host-rendered
   frame hashes matched, screenshots in `output/stage3-3c/`); **full 3C
   (handset touch/display/frame budget) pending. 3D: handset pending. Not
-  closed.**
+  closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
+  first boot -> session create -> TLS 1.3 message round-trip -> lock/unlock
+  -> reboot/resume -> stanza persistence -> clean shutdown) is **PASS
+  (emulator journey)** with evidence in `output/stage3-e2e.json` /
+  `output/stage3-e2e.md` and screenshots in `output/stage3-e2e/`; it is
+  enforced by `.github/workflows/stage3-e2e.yml`. Full 3C/3D remain open and
+  the handset-only checks stay pending in `tools/e2e/hil.md` +
+  `tools/run_stage3_hil.py` (SKIPs cleanly without a device).
 
 All verification is QEMU AArch64 only so far. Stage 3 device execution
 remains open. **3C: layout/input verified on emulator (indigo-ui minimal
@@ -195,6 +203,15 @@ VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp3.py
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp4-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp4-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp4.py
+
+# Stage 3 E2E journey (needs the throwaway test homeserver running):
+# P1 first boot -> P2 session -> P3 TLS 1.3 message round-trip -> P4 lock/unlock
+# -> P5 reboot/resume -> P6 stanza persistence -> P7 clean shutdown
+VIOLETOS_DIR=/path/to/violetos bash scripts/build-stage3-e2e-aarch64.sh
+VIOLETOS_DIR=/path/to/violetos bash scripts/package-stage3-e2e-aarch64.sh
+python3 tools/run_stage3_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
+  --json output/stage3-e2e.json
+python3 tools/run_stage3_hil.py   # handset bench stub; SKIPs with no device
 ```
 
 The CP1 image is packaged the same way as Stage 1 (`VIOLET_INITFS_EXTRA`
@@ -205,7 +222,8 @@ Container builds and the cross-platform reproducible Stage 1 wrapper are
 documented in [docs/ci-reproducibility.md](docs/ci-reproducibility.md)
 (validated for Stage 1; the CP2.5 sysroot requirement for bundled SQLite
 is implemented in the wrapper and Dockerfile). The ARM64 CI workflow is
-`.github/workflows/indigo-arm64-ci.yml`. The throwaway Synapse test
+`.github/workflows/indigo-arm64-ci.yml`; the Stage 3 E2E journey workflow is
+`.github/workflows/stage3-e2e.yml`. The throwaway Synapse test
 homeserver and its checks are documented in
 [docs/test-homeserver-runbook.md](docs/test-homeserver-runbook.md) and
 [docs/test-homeserver-validation.md](docs/test-homeserver-validation.md).

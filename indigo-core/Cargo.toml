@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autobins = false
+
+[[bin]]
+name = "indigo-core"
+path = "src/bin/indigo-core.rs"
 
 [dependencies]
 matrix-sdk-crypto = { version = "=0.21.0", default-features = false }
@@ -37,3 +42,7 @@ cp4-proof = []
 # scripts/test-homeserver-test-config.py (off by default; never enabled in
 # release builds).
 test-homeserver = []
+# Stage 3 E2E QEMU-only journey (minimal framebuffer UI + core + IPC net).
+# Off by default; enabled only by tools/run_stage3_e2e.py and the Stage 3
+# E2E CI job; never enabled in release builds.
+e2e-proof = []

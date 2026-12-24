@@ -480,7 +480,7 @@ mod stage2_cp3 {
         }
     }
 
-    fn net_denied_check() -> Result<(), (u8, &'static str)> {
+    pub(crate) fn net_denied_check() -> Result<(), (u8, &'static str)> {
         let tcp_errno = match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], 443)), Duration::from_millis(200)) {
             Ok(_) => 0,
             Err(e) => e.raw_os_error().unwrap_or(-1),
@@ -507,7 +507,7 @@ mod stage2_cp3 {
         Ok(())
     }
 
-    fn connect_ipc() -> Result<fs::File, (u8, &'static str)> {
+    pub(crate) fn connect_ipc() -> Result<fs::File, (u8, &'static str)> {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match fs::OpenOptions::new().read(true).write(true).open(IPC_CONNECT) {
@@ -520,7 +520,7 @@ mod stage2_cp3 {
         }
     }
 
-    fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
+    pub(crate) fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
         let digests = store::list_file_digests(root).map_err(|_| (92, "list_file_digests"))?;
         let mut total = 0u64;
         for d in &digests {
@@ -550,7 +550,7 @@ mod stage2_cp3 {
         store::scan_files_for_needles(root, &needles).map_err(|_| (93, "disk_scan"))
     }
 
-    fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
+    pub(crate) fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
         println!("indigo-core: guard_fail code={} reason={}", e.code(), e.reason());
         (code, detail)
     }
@@ -928,7 +928,8 @@ mod stage2_cp3 {
     }
 }
 
-#[cfg(all(feature = "cp4-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+#[cfg(all(any(feature = "cp4-proof", feature = "e2e-proof"), not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+#[allow(dead_code)]
 mod stage2_cp4 {
     //! Stage 2 Checkpoint 4 QEMU probe: minimal sync + explicit-only SAS
     //! verification + cross-signing/device trust, persisted across a restart.
@@ -994,7 +995,7 @@ mod stage2_cp4 {
         }
     }
 
-    fn net_denied_check() -> Result<(), (u8, &'static str)> {
+    pub(crate) fn net_denied_check() -> Result<(), (u8, &'static str)> {
         let tcp_errno = match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], 443)), Duration::from_millis(200)) {
             Ok(_) => 0,
             Err(e) => e.raw_os_error().unwrap_or(-1),
@@ -1021,7 +1022,7 @@ mod stage2_cp4 {
         Ok(())
     }
 
-    fn connect_ipc() -> Result<fs::File, (u8, &'static str)> {
+    pub(crate) fn connect_ipc() -> Result<fs::File, (u8, &'static str)> {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             match fs::OpenOptions::new().read(true).write(true).open(IPC_CONNECT) {
@@ -1034,7 +1035,7 @@ mod stage2_cp4 {
         }
     }
 
-    fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
+    pub(crate) fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
         let digests = store::list_file_digests(root).map_err(|_| (92, "list_file_digests"))?;
         let mut total = 0u64;
         for d in &digests {
@@ -1045,7 +1046,7 @@ mod stage2_cp4 {
         Ok((digests.len(), total))
     }
 
-    fn disk_scan_cp4(
+    pub(crate) fn disk_scan_cp4(
         root: &Path,
         pass: &SecretString,
         token: &AccessToken,
@@ -1064,13 +1065,13 @@ mod stage2_cp4 {
         store::scan_files_for_needles(root, &needles).map_err(|_| (93, "disk_scan"))
     }
 
-    fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
+    pub(crate) fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
         println!("indigo-core: guard_fail code={} reason={}", e.code(), e.reason());
         (code, detail)
     }
 
     #[cfg(feature = "test-homeserver")]
-    fn load_test_config() -> Result<login::TestConfig, (u8, &'static str)> {
+    pub(crate) fn load_test_config() -> Result<login::TestConfig, (u8, &'static str)> {
         match login::read_test_config(Path::new(login::TEST_CONFIG_PATH)) {
             Ok(c) => {
                 println!("indigo-core: test_config loaded host_ok=true host_is_matrix_org=false credentials_redacted=true");
@@ -1084,12 +1085,12 @@ mod stage2_cp4 {
     }
 
     #[cfg(not(feature = "test-homeserver"))]
-    fn load_test_config() -> Result<login::TestConfig, (u8, &'static str)> {
+    pub(crate) fn load_test_config() -> Result<login::TestConfig, (u8, &'static str)> {
         println!("indigo-core: cp4_requires_test_homeserver_feature=true");
         Err((70, "test-homeserver feature off"))
     }
 
-    fn url_encode(s: &str) -> String {
+    pub(crate) fn url_encode(s: &str) -> String {
         let mut out = String::with_capacity(s.len() * 3);
         for b in s.bytes() {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -1101,16 +1102,16 @@ mod stage2_cp4 {
         out
     }
 
-    fn sync_path_initial() -> String {
+    pub(crate) fn sync_path_initial() -> String {
         format!("{SYNC_PATH}?timeout=0&filter={}", url_encode(SYNC_FILTER_JSON))
     }
 
-    fn sync_path_since(since: &str) -> String {
+    pub(crate) fn sync_path_since(since: &str) -> String {
         format!("{SYNC_PATH}?timeout=0&since={}", url_encode(since))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_http(
+    pub(crate) fn send_http(
         reader: &mut fs::File,
         writer: &mut fs::File,
         reasm: &mut protocol::Reassembler,
@@ -1617,30 +1618,37 @@ mod stage2_cp4 {
     }
 }
 
+#[cfg(feature = "e2e-proof")]
+mod stage3_e2e;
+
 fn main() -> std::process::ExitCode {
-    #[cfg(feature = "stage1-proof")]
+    #[cfg(feature = "e2e-proof")]
+    {
+        return stage3_e2e::main();
+    }
+    #[cfg(all(feature = "stage1-proof", not(feature = "e2e-proof")))]
     {
         return stage1::main();
     }
-    #[cfg(all(feature = "cp1-proof", not(feature = "stage1-proof")))]
+    #[cfg(all(feature = "cp1-proof", not(feature = "stage1-proof"), not(feature = "e2e-proof")))]
     {
         return stage2_cp1::main();
     }
-    #[cfg(all(feature = "cp4-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+    #[cfg(all(feature = "cp4-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "e2e-proof")))]
     {
         return stage2_cp4::main();
     }
-    #[cfg(all(feature = "cp3-proof", not(feature = "cp4-proof"), not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+    #[cfg(all(feature = "cp3-proof", not(feature = "cp4-proof"), not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "e2e-proof")))]
     {
         return stage2_cp3::main();
     }
-    #[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof"), not(feature = "cp4-proof")))]
+    #[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof"), not(feature = "cp4-proof"), not(feature = "e2e-proof")))]
     {
         stage2_cp2::main()
     }
 }
 
-#[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof"), not(feature = "cp4-proof")))]
+#[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof"), not(feature = "cp4-proof"), not(feature = "e2e-proof")))]
 mod stage2_cp2 {
     //! Stage 2 Checkpoint 2 QEMU probe: persistent encrypted SqliteCryptoStore,
     //! encrypted session record, single-instance guard (stale-lock rules),
@@ -1696,7 +1704,7 @@ mod stage2_cp2 {
         }
     }
 
-    fn net_denied_check() -> Result<(), (u8, &'static str)> {
+    pub(crate) fn net_denied_check() -> Result<(), (u8, &'static str)> {
         let tcp_errno = match TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], 443)), Duration::from_millis(200)) {
             Ok(_) => 0,
             Err(e) => e.raw_os_error().unwrap_or(-1),
@@ -1753,7 +1761,7 @@ mod stage2_cp2 {
         Some((phase.to_string(), n))
     }
 
-    fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
+    pub(crate) fn print_digests(prefix: &str, root: &Path) -> Result<(usize, u64), (u8, &'static str)> {
         let digests = store::list_file_digests(root).map_err(|_| (92, "list_file_digests"))?;
         let mut total = 0u64;
         for d in &digests {
@@ -1790,7 +1798,7 @@ mod stage2_cp2 {
         RoomId::parse(CP2_ROOM).map_err(|_| (84, "room id"))
     }
 
-    fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
+    pub(crate) fn guard_fail(e: guard::GuardError, code: u8, detail: &'static str) -> (u8, &'static str) {
         println!("indigo-core: guard_fail code={} reason={}", e.code(), e.reason());
         (code, detail)
     }

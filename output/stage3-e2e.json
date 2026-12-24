@@ -1,0 +1,230 @@
+{
+  "stage": "stage3-e2e",
+  "timestamp": "2026-12-24T18:24:35Z",
+  "result": "PASS",
+  "mode": "emulator (VioletOS AArch64 QEMU)",
+  "scope_note": "Emulator journey only; full Gate 3C handset touch/display/frame-budget and Gate 3D (Wi-Fi/WPA3, radio, battery, USB Diagnostics) remain OPEN.",
+  "image_label": "violetos/build/sel4/qemu-aarch64",
+  "violetos_pin": "262b9f2ac2a462dc34b758f72cc566b5e422dd0c",
+  "phases": [
+    {
+      "id": "P1",
+      "name": "first boot",
+      "status": "PASS",
+      "checks": [
+        "empty_transcript_rendered",
+        "band_zero_rows_0_31",
+        "scanout_band_clean",
+        "no_pixels_above_y32"
+      ],
+      "evidence": {
+        "frame_hash": "665c37fd3576e971",
+        "band_zero": true,
+        "transcript_lines": 0,
+        "transcript_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "scanout_band_hits": 0,
+        "first_indigo_row": 521,
+        "screenshot": "01-first-boot.png"
+      }
+    },
+    {
+      "id": "P2",
+      "name": "session create",
+      "status": "PASS",
+      "checks": [
+        "session_created",
+        "session_enc_and_epoch_written",
+        "epoch_recorded",
+        "cap_net_denied_eacces",
+        "login_tls13"
+      ],
+      "evidence": {
+        "epoch_e0": 2,
+        "accepted_epoch": 1,
+        "record_epoch_after": 2,
+        "session_files": {
+          "session-epoch": {
+            "size": 1,
+            "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+          },
+          "session-key.enc": {
+            "size": 325,
+            "sha256": "17c4dd90e51fb5a8e1e8f0bb3c29effefd9bcba1f8c01ad2fc99f636ea7906b8"
+          },
+          "session.enc": {
+            "size": 1180,
+            "sha256": "45b41b1e18e1414916fd4b89f400f7b4f335bd5ca8d49ea2118ef5a167fd3f67"
+          }
+        },
+        "frame_hash": "895a8015a570bb81",
+        "denial": {
+          "tcp_errno": 13,
+          "udp_errno": 13,
+          "tcp6_errno": 13,
+          "udp6_errno": 13
+        },
+        "screenshot": "02-session-created.png"
+      }
+    },
+    {
+      "id": "P3",
+      "name": "message round-trip over TLS 1.3",
+      "status": "PASS",
+      "checks": [
+        "message_sent_tls13",
+        "transcript_frame_changed",
+        "egress_guard_blocks_loopback_linklocal",
+        "untrusted_ca_rejected",
+        "tls_error_code_76",
+        "no_crash_no_panic"
+      ],
+      "evidence": {
+        "frame_hash_before": "895a8015a570bb81",
+        "frame_hash_after": "e3ffa6590b49c771",
+        "transcript_lines": 1,
+        "transcript_hash": "dc9e94ef17a8182169007347472380b9ed18fef998c508d2f201644f42fe5dc7",
+        "roundtrip_sync_status": 200,
+        "roundtrip_timeline_events": 1,
+        "egress_blocked": [
+          "127.0.0.1",
+          "169.254.169.254"
+        ],
+        "screenshot": "03-message-sent.png",
+        "untrusted_net_code": 76,
+        "untrusted_net_exit": 76,
+        "untrusted_panic": false,
+        "untrusted_frame_hash": "9aaa979279b44dc1",
+        "untrusted_status": "error",
+        "untrusted_screenshot": "03b-untrusted-ca-rejected.png"
+      }
+    },
+    {
+      "id": "P4",
+      "name": "lock / unlock",
+      "status": "PASS",
+      "checks": [
+        "lock_unlock_draft_preserved",
+        "frame_hash_stable_across_lock"
+      ],
+      "evidence": {
+        "draft_len": 2,
+        "draft_intact": true,
+        "frame_hash_before": "e7c471b1343dcf21",
+        "frame_hash_after": "e7c471b1343dcf21",
+        "same_hash": true,
+        "screenshots": [
+          "04-lock-draft.png",
+          "05-unlock-draft.png"
+        ]
+      }
+    },
+    {
+      "id": "P5",
+      "name": "reboot + resume",
+      "status": "PASS",
+      "checks": [
+        "session_restored_same_epoch",
+        "no_epoch_regression",
+        "session_rollback_rejected",
+        "rollback_restore_ok",
+        "stale_guard_reclaimed",
+        "transcript_loaded_after_reboot"
+      ],
+      "evidence": {
+        "epoch_e0": 2,
+        "claimed_epoch": 2,
+        "stored_epoch_before": 1,
+        "stored_epoch_after": 2,
+        "record_epoch_after": 3,
+        "no_regression": true,
+        "rollback_rejected": true,
+        "rollback_code": "E_STORE_CORRUPT",
+        "rollback_reason": "session_rollback",
+        "rollback_restored": true,
+        "guard_reclaim": "different_boot",
+        "frame_hash": "e3ffa6590b49c771",
+        "transcript_lines": 1,
+        "transcript_hash": "dc9e94ef17a8182169007347472380b9ed18fef998c508d2f201644f42fe5dc7"
+      }
+    },
+    {
+      "id": "P6",
+      "name": "stanza persistence",
+      "status": "PASS",
+      "checks": [
+        "several_messages_sent",
+        "transcript_order_intact_before_reboot",
+        "transcript_order_intact_after_reboot",
+        "frame_hash_stable_across_reboot"
+      ],
+      "evidence": {
+        "messages": 3,
+        "transcript_lines": 4,
+        "transcript_hash": "08aed52b8cbc5ff95830fafa7ced7564a529f6cfdb2511f1a4fa50fe4af2ee77",
+        "frame_hash": "df2c038cce562651",
+        "screenshot": "06-stanzas-before-reboot.png",
+        "frame_hash_before_reboot": "df2c038cce562651",
+        "frame_hash_after_reboot": "df2c038cce562651",
+        "same_frame_hash": true,
+        "screenshot_after_reboot": "07-resumed-after-reboot.png"
+      }
+    },
+    {
+      "id": "P7",
+      "name": "clean shutdown",
+      "status": "PASS",
+      "checks": [
+        "graceful_shutdown",
+        "state_files_fsynced",
+        "disk_plaintext_scan_clean",
+        "guard_released",
+        "no_panic_or_restart_loop"
+      ],
+      "evidence": {
+        "store_closed": true,
+        "fsynced": true,
+        "files_fsynced": 3,
+        "dir_fsynced": true,
+        "guard_released": true,
+        "outbox_pending": 0,
+        "disk_plaintext_scan_clean": true,
+        "hits": 0,
+        "core_exit": 0,
+        "net_exit": 0
+      }
+    }
+  ],
+  "screenshots": [
+    "01-first-boot.png",
+    "02-session-created.png",
+    "03-message-sent.png",
+    "03b-untrusted-ca-rejected.png",
+    "04-lock-draft.png",
+    "05-unlock-draft.png",
+    "06-stanzas-before-reboot.png",
+    "07-resumed-after-reboot.png"
+  ],
+  "guest_log_scans": {
+    "boot1": {
+      "clean": true,
+      "hits": [],
+      "bytes": 11473
+    },
+    "boot2": {
+      "clean": true,
+      "hits": [],
+      "bytes": 13892
+    },
+    "boot3": {
+      "clean": true,
+      "hits": [],
+      "bytes": 6017
+    },
+    "untrusted": {
+      "clean": true,
+      "hits": [],
+      "bytes": 5697
+    }
+  },
+  "errors": []
+}
