@@ -1,0 +1,10 @@
+/target/
+/build/
+/violetos/
+# Prebuilt app binaries are build outputs (xtask package copies them from
+# target/); never commit them.
+/initfs-extra*/apps/
+*.log
+*.pid
+/probe-guest.log
+__pycache__/

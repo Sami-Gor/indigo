@@ -1,0 +1,4 @@
+# Stage 1 net-worker boundary: the only side with network access, accepting only indigo-core.
+caps: net
+ipc: accept indigo-core
+why: Proxy a bounded HTTPS request for indigo-core over capability-scoped IPC

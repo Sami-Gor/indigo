@@ -1,0 +1,19 @@
+.git
+target
+build
+**/__pycache__
+*.log
+*.pid
+stage1-guest.log
+probe-guest.log
+# CP2.5: keep nested VioletOS checkouts, build outputs, images and firmware
+# caches out of the Docker build context (a nested violetos/ is ~740 MB).
+violetos/
+build/
+target/
+*.img
+*.cpio
+firmware/
+**/firmware/
+firmware-cache/
+**/firmware-cache/

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["indigo-core", "indigo-net", "indigo-ui", "xtask"]
+exclude = ["vendor/matrix-sdk-sqlite"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.96"
+license = "Apache-2.0"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+opt-level = "z"
+strip = true
+codegen-units = 1
+overflow-checks = true

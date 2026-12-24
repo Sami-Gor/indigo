@@ -1,0 +1,185 @@
+//! Test-homeserver stop, ported from scripts/test-homeserver-stop.sh.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{exit, Command, Stdio};
+use std::thread::sleep;
+use std::time::Duration;
+
+use crate::{fail, repo_root};
+
+fn lossy(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Lexically normalises . and .. (without resolving symlinks).
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// os.path.realpath(p): resolves symlinks in the existing prefix and keeps
+/// the missing tail, normalising . and .. on the way.
+pub fn realpath_nonstrict(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir()
+            .unwrap_or_else(|e| fail(&format!("getcwd: {e}")))
+            .join(p)
+    };
+    let abs = lexical(&abs);
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = abs.clone();
+    loop {
+        if let Ok(real) = fs::canonicalize(&cur) {
+            let mut out = real;
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return lexical(&out);
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cur = parent.to_path_buf();
+            }
+            _ => return abs,
+        }
+    }
+}
+
+/// The state-dir guard shared by start and stop: the resolved state dir must
+/// be strictly under <root>/build. Returns the resolved dir or exits 2.
+pub fn guard_state_dir(root: &Path, state: &Path, prog: &str) -> PathBuf {
+    let root_r = realpath_nonstrict(root);
+    let target = realpath_nonstrict(state);
+    let build = root_r.join("build");
+    if target == build || !target.starts_with(&build) {
+        eprintln!("{prog}: state dir must be under {}", lossy(&build));
+        exit(2);
+    }
+    target
+}
+
+/// Byte-for-byte what `sed -n '2,8p' scripts/test-homeserver-stop.sh` prints,
+/// including that script's usage line and its trailing `set -euo pipefail`.
+pub const STOP_HELP: &str = "Stop the throwaway test homeserver and its TLS proxy started by\nscripts/test-homeserver-start.sh. With --purge, delete the state directory\n(ephemeral credentials, database, certificates, logs); only paths under the\nrepo's ignored build/ directory can be removed.\n\n  ./scripts/test-homeserver-stop.sh [--state-dir build/tmp/test-homeserver] [--purge]\nset -euo pipefail\n";
+
+fn kill_cmd(sig: &str, pid: &str) -> bool {
+    Command::new("kill")
+        .arg(sig)
+        .arg(pid)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Reads a pid file the way pid="$(cat file)" does: trailing newlines stripped.
+pub fn read_line(pidfile: &Path) -> String {
+    let mut s = fs::read(pidfile)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    while s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}
+
+pub fn stop_pidfile(pidfile: &Path) {
+    if !pidfile.is_file() {
+        return;
+    }
+    let pid = read_line(pidfile);
+    if !pid.is_empty() && kill_cmd("-0", &pid) {
+        kill_cmd("-TERM", &pid);
+        let mut n = 0;
+        while n < 50 && kill_cmd("-0", &pid) {
+            sleep(Duration::from_millis(200));
+            n += 1;
+        }
+        if kill_cmd("-0", &pid) {
+            kill_cmd("-KILL", &pid);
+        }
+    }
+    let _ = fs::remove_file(pidfile);
+}
+
+pub fn which(name: &str) -> bool {
+    env::var_os("PATH")
+        .map(|p| env::split_paths(&p).any(|d| d.join(name).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn homeserver_stop(args: &[String]) {
+    let root = repo_root();
+    let mut state_dir = root.join("build/tmp/test-homeserver");
+    let mut purge = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                // bash: STATE_DIR="${2:-}"; shift 2. With no value left, bash 3.2's
+                // shift fails and `set -e` ends the script silently with status 1.
+                let Some(v) = args.get(i + 1) else { exit(1) };
+                state_dir = PathBuf::from(v);
+                i += 2;
+            }
+            "--purge" => {
+                purge = true;
+                i += 1;
+            }
+            "-h" | "--help" => {
+                print!("{STOP_HELP}");
+                exit(0);
+            }
+            other => {
+                eprintln!("test-homeserver-stop: unknown argument: {other}");
+                exit(2);
+            }
+        }
+    }
+    let state = guard_state_dir(&root, &state_dir, "test-homeserver-stop");
+    let sd = lossy(&state);
+    if !state.is_dir() {
+        println!("homeserver: no state directory at {sd}");
+        exit(0);
+    }
+
+    // Stop the proxy first, then the homeserver.
+    stop_pidfile(&state.join("tls-proxy.pid"));
+    let dname = state.join("docker.name");
+    if dname.is_file() {
+        let cname = read_line(&dname);
+        if !cname.is_empty() && which("docker") {
+            let _ = Command::new("docker")
+                .args(["stop", "-t", "10", &cname])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_file(&dname);
+    }
+    stop_pidfile(&state.join("server.pid"));
+    stop_pidfile(&state.join("synapse.pid"));
+    stop_pidfile(&state.join("conduit.pid"));
+
+    println!("homeserver: stopped ({sd})");
+    if purge {
+        let _ = fs::remove_dir_all(&state);
+        println!("homeserver: purged ({sd})");
+    }
+}

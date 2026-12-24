@@ -1,0 +1,38 @@
+[package]
+name = "indigo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+matrix-sdk-crypto = { version = "=0.21.0", default-features = false }
+matrix-sdk-sqlite = { path = "../vendor/matrix-sdk-sqlite", default-features = false, features = ["crypto-store", "bundled"] }
+matrix-sdk-store-encryption = { version = "=0.21.0" }
+ruma = { version = "=0.18.0", default-features = false, features = ["client-api-c"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "time", "sync"] }
+serde = { version = "1.0", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+zeroize = { version = "1.9", default-features = false }
+rustix = { version = "1.1", default-features = false, features = ["process", "time", "std"] }
+getrandom = "0.3"
+sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
+
+[features]
+default = []
+# Stage 1 QEMU proof mode (v1 framing, /_matrix/client/versions proxy).
+# Off by default: default builds run the Stage 2 probe.
+stage1-proof = []
+# Stage 2 Checkpoint 1 QEMU proof mode (protocol v2 full-duplex IPC +
+# in-memory OlmMachine only, no persistent store).
+cp1-proof = []
+# Stage 2 Checkpoint 3 QEMU proof mode (password/token login over indigo-net
+# IPC + encrypted session persistence/restore; no Sliding Sync, no SAS).
+cp3-proof = []
+# Stage 2 Checkpoint 4 QEMU proof mode (minimal sync + explicit-only SAS
+# verification + cross-signing trust persistence across a QEMU reboot).
+cp4-proof = []
+# Test-only: read the throwaway /etc/indigo/test-config.json written by
+# scripts/test-homeserver-test-config.py (off by default; never enabled in
+# release builds).
+test-homeserver = []

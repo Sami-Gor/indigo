@@ -1,0 +1,3 @@
+# Stage 0 proof-of-life probe: DNS and TLS/HTTP only.
+caps: net
+why: Check DNS and HTTPS reachability for Stage 0

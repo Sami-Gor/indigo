@@ -1,0 +1,41 @@
+diff --git a/apps/open/home/src/edit.rs b/apps/open/home/src/edit.rs
+index 8440ce8..ee4c146 100644
+--- a/apps/open/home/src/edit.rs
++++ b/apps/open/home/src/edit.rs
+@@ -625,7 +625,7 @@ pub fn on_home(name: &str) -> bool {
+             name,
+             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
+                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
+-                | "abi64" | "sounds"
++                | "abi64" | "sounds" | "indigo-probe"
+         );
+     }
+     matches!(
+@@ -637,7 +637,7 @@ pub fn on_home(name: &str) -> bool {
+             | "health" | "store" | "violet-repos" | "settings" | "myviolet"
+             // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
+             | "bitchat"
+-            | "abi64" | "sounds"
++            | "abi64" | "sounds" | "indigo-probe"
+     )
+ }
+ pub fn protected(id: &str) -> bool {
+diff --git a/targets/qemu/home_grid.py b/targets/qemu/home_grid.py
+index d4f2a76..568506d 100644
+--- a/targets/qemu/home_grid.py
++++ b/targets/qemu/home_grid.py
+@@ -14,12 +14,12 @@ STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
+ ON_HOME = {
+     "music", "locomo", "recorder", "calculator", "compass", "notes",
+     "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
+-    "violet-repos", "settings", "missions", "abi64", "sounds",
++    "violet-repos", "settings", "missions", "abi64", "sounds", "indigo-probe",
+ }
+ STUDIO_ON_HOME = {
+     "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
+     "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
+-    "myviolet", "bitchat", "abi64", "sounds",
++    "myviolet", "bitchat", "abi64", "sounds", "indigo-probe",
+ }
+ GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
+ 

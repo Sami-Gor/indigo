@@ -1,0 +1,44 @@
+[package]
+name = "indigo-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rustix = { version = "1.1", features = ["net"] }
+getrandom = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+zeroize = { version = "1.9", default-features = false }
+
+[[bin]]
+name = "indigo-probe"
+path = "src/bin/indigo-probe.rs"
+
+[[bin]]
+name = "indigo-net"
+path = "src/bin/indigo-net.rs"
+
+[features]
+default = []
+# QEMU-only: allow VioletOS's runtime-resolver stand-in range 198.18.0.0/15
+# so the QEMU proxy proof can resolve public hostnames through the bridge.
+# Off by default; default/release builds block 198.18.0.0/15. Enabled only by
+# scripts/build-stage1-aarch64.sh for the QEMU stage1 image.
+violetos-standin = []
+# Stage 1 QEMU proof mode (v1 framing, /_matrix/client/versions proxy).
+# Off by default: default builds run the Stage 2 probe.
+stage1-proof = []
+# Stage 2 Checkpoint 1 QEMU proof mode (protocol v2 full-duplex IPC probe).
+cp1-proof = []
+# Stage 2 Checkpoint 3 QEMU proof mode (bounded HTTP_REQUEST proxy for login +
+# whoami against the local throwaway test homeserver; no Sliding Sync).
+cp3-proof = []
+# Stage 2 Checkpoint 4 QEMU proof mode: the cp3 proxy plus the bounded GET
+# /sync target (query-bounded) for the CP4 guest flow.
+cp4-proof = []
+# Test-only: read /etc/indigo/test-config.json for hostname + CA path and
+# trust that CA alongside embedded webpki roots. Off by default.
+test-homeserver = []
