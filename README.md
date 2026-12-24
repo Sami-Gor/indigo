@@ -1,6 +1,6 @@
 # Indigo
 
-<p align="center"><img src="assets/indigo-logo-256.png" alt="Indigo logo" width="128"></p>
+<p align="center"><img src="docs/assets/logo.png" alt="Indigo" width="420"></p>
 
 [![Indigo ARM64 CI](https://github.com/Sami-Gor/indigo/actions/workflows/indigo-arm64-ci.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/indigo-arm64-ci.yml)
 ![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-blue)
