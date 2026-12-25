@@ -4,19 +4,19 @@ This document records the Stage 1 build environment (Dockerfile and
 `scripts/ci/`), the reproducible cross-platform build wrapper, the macOS vs
 container Stage 1 binary comparison (now bit-identical), the `run_stage1.py`
 timing, and what the ARM64 CI workflow assumes. Measurements below were taken
-on 2026-12-22 at Indigo base commit `c85ad07` (worktree HEAD `2f5ca09` on
+on 2026-12-22 at Indigo base commit (pre-rewrite commit, no longer available; worktree HEAD was also a pre-rewrite commit, no longer available on
 branch `ci-repro`) with the VioletOS reference checkout at
 `23da419e3160384100f50df33b4c36ab7ba1661a`. Stage 1 sources are unchanged from
-`c85ad07`; Agent D's Stage 2 `protocol.rs` files are not in this tree yet (base
+pre-rewrite commit, no longer available; Agent D's Stage 2 `protocol.rs` files are not in this tree yet (base
 caveat: this work sits on `ci-repro`, not on a merged `main`).
 
-**Historical scope and current status (post-CP4, `main` `a9e9a5f`):** the
-references above and below to `ci-repro`, `ci-repro-fixed`, base `c85ad07`,
-worktree HEAD `2f5ca09`, and the old merge commit `3b6d5cb` are historical
-validation contexts. **The old merge `3b6d5cb` remains HELD and was never
+**Historical scope and current status (post-CP4, `main` `8088c7fa736e2cffb98214be139acda637cef84f`):** the
+references above and below to `ci-repro`, `ci-repro-fixed`, base pre-rewrite commit, no longer available,
+worktree HEAD (pre-rewrite commit, no longer available), and the old merge commit (pre-rewrite commit, no longer available) are historical
+validation contexts. **The old merge (pre-rewrite commit, no longer available) remains HELD and was never
 merged into `main` — do not treat it as merged.** The reproducible-build and
 CP2.5 sysroot changes it carried were replayed linearly onto `main` as
-`e112a1c`, `4c3daf0`, and `5b424c9` and are present on `main` (`a9e9a5f`).
+pre-rewrite commits, no longer available and are present on `main` (`8088c7fa736e2cffb98214be139acda637cef84f`).
 All measurements and test counts in this document are historical for that
 Stage 1 / `ci-repro` tree; current `main` suites are indigo-core 96 /
 indigo-net 36 (0 failed).
@@ -52,7 +52,7 @@ Cargo's host-dependent crate metadata hash in a `RUSTC_WRAPPER` (see
 | C compiler flags | `--target=aarch64-linux-musl -march=armv8-a -mcpu=cortex-a53 -mno-outline-atomics` + `-ffile-prefix-map=…` (same both sides) | same |
 | Cargo registry | `$HOME/.cargo` (remapped to `/cargo`) | `/usr/local/cargo` (remapped to `/cargo`) |
 | Workspace / VioletOS | `$HOME/indigo-agent-f` → `/indigo`; `$HOME/violetos-agent-f` → `/violetos` | `/src/indigo` → `/indigo`; `/opt/violetos` → `/violetos` |
-| `SOURCE_DATE_EPOCH` | `1797959253` (2026-12-22T17:07:33Z, base commit `c85ad07` timestamp) | same default in the wrapper |
+| `SOURCE_DATE_EPOCH` | `1797959253` (2026-12-22T17:07:33Z, base commit (pre-rewrite commit, no longer available) timestamp) | same default in the wrapper |
 | `.comment` normalisation | `$SYSROOT/lib/rustlib/aarch64-apple-darwin/bin/rust-objcopy` (LLVM 22.1.8-rust-1.98.1) | `$SYSROOT/lib/rustlib/aarch64-unknown-linux-gnu/bin/rust-objcopy` (same) |
 | VioletOS files | `$HOME/violetos-agent-f/tools/{relro_seal.rs,no-unwind.ld}` | `/opt/violetos/tools/…` from the named build context, hash-pinned in the Dockerfile |
 
@@ -97,7 +97,7 @@ clang's own resource headers, not a musl sysroot.
 
 The wrapper exports `SOURCE_DATE_EPOCH=1797959253` by default; the value is a
 hard-coded constant (the container build context excludes `.git`, so
-`git log` is unavailable there). It equals the base commit `c85ad07` timestamp
+`git log` is unavailable there). It equals the base commit (pre-rewrite commit, no longer available) timestamp
 (`2026-12-22T17:07:33Z`), identical on both hosts. Neither cargo/rustc nor the
 `cc` crate consumes it for ELF output today, but exporting it keeps any step
 that opts in deterministic and documents the intended build time.
@@ -294,7 +294,7 @@ Notable section sizes of the new `indigo-net` (identical both sides):
 
 ### Historical F1 results (before the fixes above)
 
-At base commit `c85ad07` with NDK clang 19.0.1 on macOS and musl-gcc GCC
+At the base commit (pre-rewrite commit, no longer available) with NDK clang 19.0.1 on macOS and musl-gcc GCC
 13.3.0 in the container, `indigo-core` differed only in `.comment` (360,576 B
 `1da77a33…` vs 360,560 B `1e9022de…`) and `indigo-net` differed in code, data
 and metadata (1,045,328 B `23cb5e04…` vs 1,047,592 B `9ad0db45…`), with
@@ -532,10 +532,10 @@ binaries now needs the pinned VioletOS musl sysroot headers:
 - the reproducible wrapper in the container (`scripts/ci/build-stage1-in-container.sh`);
 - a plain `cargo build --target aarch64-unknown-linux-musl` on macOS.
 
-This requirement was identified on the held merge `3b6d5cb` (main +
+This requirement was identified on the held merge (pre-rewrite commit, no longer available) (main +
 `ci-repro`, which was never merged). The old `ci-repro` branch itself
-(`99d2fe7`) was Stage 1 and had no SQLite. The sysroot requirement and fix are
-now landed on `main` through `e112a1c`, `4c3daf0`, and `5b424c9` (CP2.5).
+(pre-rewrite commit, no longer available) was Stage 1 and had no SQLite. The sysroot requirement and fix are
+now landed on `main` through pre-rewrite commits, no longer available (CP2.5).
 
 ### Sysroot pin
 
@@ -598,8 +598,8 @@ cargo build --release --locked --target aarch64-unknown-linux-musl
 ```
 
 This succeeds. Plain cargo is **not** the reproducible path: from a clean
-historical context of the held merge `3b6d5cb` + CP2.5 fixes (never merged;
-content re-landed at `e112a1c`/`4c3daf0`/`5b424c9`) it produced
+historical context of the held merge (pre-rewrite commit, no longer available) + CP2.5 fixes (never merged;
+content re-landed at pre-rewrite commits, no longer available) it produced
 
 | binary | plain macOS cargo | reproducible wrapper (macOS and container) |
 |---|---|---|
@@ -611,7 +611,7 @@ because plain cargo does not apply the wrapper's path remaps, feature set
 
 ### CP2.5 verification (fresh `git archive` contexts)
 
-Context (historical): `git archive 3b6d5cb` (the held merge, never merged)
+Context (historical): `git archive` of a pre-rewrite commit, no longer available (the held merge, never merged)
 with the four CP2.5 files
 (`.dockerignore`, `Dockerfile`, `scripts/ci/build-stage1-reproducible.sh`,
 `scripts/ci/musl-sysroot-env.sh`) overlaid from the `ci-repro` working tree.

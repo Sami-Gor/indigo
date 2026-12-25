@@ -2,11 +2,10 @@
 
 **Status:** Historical draft prerequisite for Indigo Phase 1 (kept for
 design history; implemented in VioletOS pin `262b9f2a`; Stage 1 and Stage 2
-are complete at `main` `a9e9a5f`).
+are complete at `main` `8088c7fa736e2cffb98214be139acda637cef84f`).
 **VioletOS pin inspected:** `d9f0570444750935f523c82b4be00dde09140e4e`.
 **Stage 0 baseline preserved:** no Stage 0 probe, image, or result is changed
-(Indigo baseline commit `a6db953d2f7d1d9ac29f45aee787e24ea330fc59` remains the
-parent). At the time of this draft, no Matrix identity keys were generated
+(Indigo baseline: pre-rewrite commit, no longer available). At the time of this draft, no Matrix identity keys were generated
 and Stage 1 had not yet begun.
 
 ## 1. Why this prerequisite exists

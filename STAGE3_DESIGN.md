@@ -1,7 +1,7 @@
 # Stage 3 design — Radio-Resilient Sync & Offline Queue
 
 - **Status:** Approved (implementation baseline)
-- **Base commit:** `ec7b379f8c32916d0c6b4265b66687659b8d6aaf` (`main`)
+- **Base commit:** `8088c7fa736e2cffb98214be139acda637cef84f` (`main`)
 - **Author:** Indigo engineering (goose draft)
 - **Date:** 2026-12-23
 - **Reviewers:** Approved by project owner
