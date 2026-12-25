@@ -386,9 +386,9 @@ try:
         lost = latest_line("indigo-e2e: lifecycle=focus_lost")
         if "draft_intact=true" not in lost or "draft_len=2" not in lost:
             raise RuntimeError("lock did not preserve draft: " + lost)
-        # Two power presses inside the runtime's 320 ms double-press window
-        # open Home's power sheet instead of locking/unlocking; wait it out.
-        time.sleep(0.5)
+        # The lock press has already been acted on (its 320 ms double-press
+        # window is closed when screen_off fires); a marker-observed unlock
+        # press is not paired with it. No wall-clock sleep is needed here.
         g.unlock("0000")
         g.until("focus gained", lambda: "indigo-e2e: lifecycle=focus_gained" in g.everything(), 30)
         gained = latest_line("indigo-e2e: lifecycle=focus_gained")
@@ -400,6 +400,13 @@ try:
             raise RuntimeError(f"frame changed across lock ({pre_hash} -> {post['frame_hash']})")
         if post.get("draft_len") != "2":
             raise RuntimeError("draft length after unlock is not 2")
+        text_after_unlock = g.everything()
+        if "home: power sheet" in text_after_unlock:
+            raise RuntimeError("Home power sheet opened during lock/unlock; app lost foreground")
+        gained_at = text_after_unlock.rfind("indigo-e2e: lifecycle=focus_gained")
+        lost_at = text_after_unlock.rfind("indigo-e2e: lifecycle=focus_lost")
+        if lost_at > gained_at:
+            raise RuntimeError("app lost focus after unlock before typing")
         g.save_screenshot(os.path.join(SHOTS, "05-unlock-draft.png"))
         g.type_text("\b\b")
         g.until("draft cleared", lambda: any("draft_len=0 " in l and "cursor=0 " in l for l in g.frame_lines()), 30)

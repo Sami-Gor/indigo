@@ -269,16 +269,24 @@ class Session:
             )
 
     def power_press(self):
-        """Short press of the power key via the QEMU fixture page."""
+        """Short press of the power key via the QEMU fixture page.
+
+        The fixture latches presses in word 18 (targets/qemu/power.rs): that
+        counter is the documented way a press shorter than the Open Runtime's
+        40 ms poll is seen. Do not also toggle the held-level word here: the
+        two words are not written atomically, and a poll that samples the old
+        level with the new count sees a release/short press; if the held word
+        becomes visible before the next poll, the same press is then paired
+        with the wake_release window and classified as a double press (which
+        opens Home's power sheet and steals the app's focus). Writing only
+        the latched counter and wake line makes the short press a single
+        atomic transition, independent of host scheduling.
+        """
         def word(i):
             return struct.unpack_from("<I", self.low, POWER_PAGE + i * 4)[0]
 
-        struct.pack_into("<I", self.low, POWER_PAGE + POWER_KEY_LEVEL * 4, 1)
         struct.pack_into("<I", self.low, POWER_PAGE + POWER_KEY_PRESSES * 4, word(POWER_KEY_PRESSES) + 1)
         struct.pack_into("<I", self.low, POWER_PAGE + POWER_WAKE_LINES * 4, word(POWER_WAKE_LINES) | 1)
-        time.sleep(0.02)
-        struct.pack_into("<I", self.low, POWER_PAGE + POWER_KEY_LEVEL * 4, 0)
-        time.sleep(0.05)
 
     def press(self, key):
         k = key.lower()
