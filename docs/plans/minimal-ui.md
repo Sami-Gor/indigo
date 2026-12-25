@@ -6,9 +6,9 @@ Status: **M1–M3 implemented for the emulator layout/input milestone.**
 with reproducible evidence and screenshots under `output/stage3-3c/`.
 The emulator evidence renders deterministic fixture view models. The live
 protocol v3 UI IPC path (core `ViewModel` publisher + typed command handler;
-UI client, state update and command emitter) is now implemented and
-host-tested; a separate-process emulator run and hardware validation are not
-yet done.
+UI client, state update and command emitter) is implemented, host-tested and
+exercised as two separate processes in the AArch64 QEMU emulator journey
+(`tools/run_live_ipc_e2e.py`, L1..L5); hardware validation is not yet done.
 **Full Gate 3C remains OPEN pending handset touch/display/frame-budget
 sign-off, and Gate 3D remains OPEN pending a handset.** Emulator evidence
 alone does not close either gate.
@@ -39,10 +39,11 @@ and input checks on the VioletOS AArch64 emulator:
 - A general-purpose text editor or IME; only the minimum keyboard surface
   needed to test occlusion and input.
 - Live `indigo-core` ↔ `indigo-ui` IPC wiring in the 3C fixture harness: the
-  live path is implemented and host-tested (`indigo-core/src/ui_ipc.rs`,
-  `indigo-ui/src/ipc.rs`), but the 3C emulator harness still runs
-  deterministic fixtures and a separate-process emulator journey/hardware
-  validation remains open.
+  live path is implemented, host-tested and exercised as two separate
+  processes in the AArch64 QEMU emulator journey (`indigo-core/src/ui_ipc.rs`,
+  `indigo-ui/src/ipc.rs`, `tools/run_live_ipc_e2e.py`), but the 3C emulator
+  harness still runs deterministic fixtures and hardware validation remains
+  open.
 
 ## Implemented interface: indigo-ui ↔ indigo-core
 
@@ -80,8 +81,10 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   oversized, replayed, unknown or wrong-direction messages fail closed;
   bounded queues/backpressure (core publisher 4, core command queue 8, UI
   outbound queue 16) and `Zeroizing` command/envelope/frame buffers apply. The
-  3C app still renders deterministic fixture view models until the
-  separate-app emulator journey is wired.
+  3C fixture app still renders deterministic fixture view models; the
+  two-process live-IPC AArch64 QEMU journey (`tools/run_live_ipc_e2e.py`,
+  L1..L5) uses a feature-gated `indigo-ui-live` proof binary as its own
+  process (emulator only; hardware unverified).
 - **Single read-only core accessor:** `indigo_core::view::view_model(machine,
   queue, backoff) -> ViewModel` derives a bounded, sanitized snapshot from
   existing core state — identity presence booleans, outbound queue length, and
@@ -140,7 +143,8 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   manifest pair (`stage3-live-apps/indigo-ui/manifest.txt` +
   `stage3-live-apps/indigo-core/manifest.txt`) adds only the mutual
   capability-scoped `ipc: connect indigo-core` / `ipc: accept indigo-ui`
-  grants for a future separate-app live image. The
+  grants and is packaged into the two-process live-IPC QEMU image
+  (emulator only). The
   documented test-only Home visibility patch
   (`patches/violetos-test-stage1.patch`) adds `indigo-ui` to Home's lists so
   the emulator can launch it as an open app.

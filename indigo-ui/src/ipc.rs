@@ -390,6 +390,49 @@ impl<R: Read, W: Write> UiClient<R, W> {
             }
         }
     }
+
+    /// Test-only hostile-frame probe for the two-process QEMU journey: emit a
+    /// valid protocol v3 `MSG_SYNC_BATCH` message whose UI command payload is
+    /// one byte over `MAX_UI_COMMAND_BYTES`, so the core process must reject
+    /// it fail-closed (`E_FRAME_TOO_LARGE`, stream closed, no state change).
+    /// Built only with the `live-ui-proof` feature; never part of the default
+    /// or release `indigo-ui` client surface.
+    #[cfg(feature = "live-ui-proof")]
+    pub fn write_oversized_probe_frame_for_test(&mut self) -> Result<u32, UiIpcError> {
+        if self.closed {
+            return Err(UiIpcError::Closed);
+        }
+        let request_id = self.next_request_id;
+        if request_id == 0 {
+            return Err(UiIpcError::SequenceOverflow);
+        }
+        let next_request_id = request_id
+            .checked_add(1)
+            .ok_or(UiIpcError::SequenceOverflow)?;
+        let seq = self
+            .next_command_seq
+            .checked_add(1)
+            .ok_or(UiIpcError::SequenceOverflow)?;
+        let payload = Zeroizing::new(vec![b' '; MAX_UI_COMMAND_BYTES + 1]);
+        let mut envelope = Zeroizing::new(Vec::with_capacity(UI_ENVELOPE_LEN + payload.len()));
+        encode_ui_envelope_into(UI_KIND_COMMAND, seq, &payload, &mut envelope);
+        if protocol::write_message(
+            &mut self.writer,
+            &mut self.seq,
+            protocol::MSG_SYNC_BATCH,
+            request_id,
+            &envelope,
+        )
+        .is_err()
+        {
+            self.closed = true;
+            return Err(UiIpcError::Protocol);
+        }
+        self.next_command_seq = seq;
+        self.next_request_id = next_request_id;
+        self.in_flight.insert(request_id);
+        Ok(request_id)
+    }
 }
 
 /// Open the core UI IPC device stream with a bounded startup retry.
@@ -758,5 +801,27 @@ mod tests {
         ));
         assert_eq!(client.queued_commands(), 0);
         assert_eq!(client.emit_send("ok".to_string()).unwrap(), 1);
+    }
+
+    #[cfg(feature = "live-ui-proof")]
+    #[test]
+    fn oversized_probe_frame_is_valid_protocol_and_oversized_ui_payload() {
+        let mut writer = Vec::new();
+        let mut client = UiClient::new(std::io::empty(), &mut writer);
+        let request_id = client.write_oversized_probe_frame_for_test().unwrap();
+        assert_eq!(request_id, 1);
+        assert_eq!(client.in_flight(), 1);
+        drop(client);
+
+        let mut reader: &[u8] = &writer;
+        let mut reasm = protocol::Reassembler::new();
+        let message = protocol::read_message(&mut reader, &mut reasm).unwrap();
+        assert_eq!(message.msg_type, protocol::MSG_SYNC_BATCH);
+        assert_eq!(message.request_id, 1);
+        let (seq, kind, payload) = parse_ui_envelope(&message.body).unwrap();
+        assert_eq!(seq, 1);
+        assert_eq!(kind, UI_KIND_COMMAND);
+        assert_eq!(payload.len(), MAX_UI_COMMAND_BYTES + 1);
+        assert!(validate_ui_payload(kind, payload.len()).is_err());
     }
 }
