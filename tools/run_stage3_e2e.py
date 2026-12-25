@@ -382,14 +382,17 @@ try:
         pre_hash = pre["frame_hash"]
         g.save_screenshot(os.path.join(SHOTS, "04-lock-draft.png"))
         g.lock()
+        # Wait for the Open Runtime's own screen-off transition, not only the
+        # app's lifecycle event: power.asleep is set before "[open] screen off"
+        # is logged, and only then is a following press a screen-on press
+        # rather than another pending short press.
+        g.until("screen off", lambda: "[open] screen off" in g.everything(), 30)
         g.until("focus lost", lambda: "indigo-e2e: lifecycle=focus_lost" in g.everything(), 30)
         lost = latest_line("indigo-e2e: lifecycle=focus_lost")
         if "draft_intact=true" not in lost or "draft_len=2" not in lost:
             raise RuntimeError("lock did not preserve draft: " + lost)
-        # The lock press has already been acted on (its 320 ms double-press
-        # window is closed when screen_off fires); a marker-observed unlock
-        # press is not paired with it. No wall-clock sleep is needed here.
         g.unlock("0000")
+        g.until("screen on", lambda: "[open] screen on" in g.everything(), 30)
         g.until("focus gained", lambda: "indigo-e2e: lifecycle=focus_gained" in g.everything(), 30)
         gained = latest_line("indigo-e2e: lifecycle=focus_gained")
         if "draft_intact=true" not in gained or "draft_len=2" not in gained:
@@ -403,6 +406,8 @@ try:
         text_after_unlock = g.everything()
         if "home: power sheet" in text_after_unlock:
             raise RuntimeError("Home power sheet opened during lock/unlock; app lost foreground")
+        if text_after_unlock.rfind("[open] screen off") > text_after_unlock.rfind("[open] screen on"):
+            raise RuntimeError("screen turned off again after unlock")
         gained_at = text_after_unlock.rfind("indigo-e2e: lifecycle=focus_gained")
         lost_at = text_after_unlock.rfind("indigo-e2e: lifecycle=focus_lost")
         if lost_at > gained_at:

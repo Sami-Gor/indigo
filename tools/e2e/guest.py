@@ -273,20 +273,27 @@ class Session:
 
         The fixture latches presses in word 18 (targets/qemu/power.rs): that
         counter is the documented way a press shorter than the Open Runtime's
-        40 ms poll is seen. Do not also toggle the held-level word here: the
-        two words are not written atomically, and a poll that samples the old
-        level with the new count sees a release/short press; if the held word
-        becomes visible before the next poll, the same press is then paired
-        with the wake_release window and classified as a double press (which
-        opens Home's power sheet and steals the app's focus). Writing only
-        the latched counter and wake line makes the short press a single
-        atomic transition, independent of host scheduling.
+        40 ms poll is seen by GET POWER_KEY, and it is the only word written
+        here. Do not set the held-level word 17 or the wake line (word 13
+        bit 0) as well: the wake line goes to Power's wake sources, which set
+        POWER_INFO_WANT_SLEEP/WANT_WAKE for the launcher's independent 100 ms
+        poll. That path sleeps/wakes the microkernel Runtime while the Open
+        Runtime's own lock state machine (runtime/open/lock.rs) waits out its
+        320 ms double-press window before acting on the counted press. The
+        two paths are not ordered: the wake line can make the app report
+        focus_lost/focus_gained before the Open Runtime has called screen_off
+        or screen_on, so an unlock sent on that marker is either paired as a
+        double press (Home's power sheet takes focus) or processed while
+        power.asleep is still false, starting a second pending short whose
+        delayed screen_off arrives after the app regained focus, leaving the
+        screen dark and touches dropped. The Runtime's screen_off/screen_on
+        send EXECUTE POWER 1/0 to Power themselves, so the latched counter
+        alone drives the complete lock/unlock state machine.
         """
         def word(i):
             return struct.unpack_from("<I", self.low, POWER_PAGE + i * 4)[0]
 
         struct.pack_into("<I", self.low, POWER_PAGE + POWER_KEY_PRESSES * 4, word(POWER_KEY_PRESSES) + 1)
-        struct.pack_into("<I", self.low, POWER_PAGE + POWER_WAKE_LINES * 4, word(POWER_WAKE_LINES) | 1)
 
     def press(self, key):
         k = key.lower()
