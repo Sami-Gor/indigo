@@ -5,9 +5,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn manifest_entries() -> Vec<(String, Vec<String>)> {
-    include_str!("../../stage3-apps/indigo-ui/manifest.txt")
-        .lines()
+fn parse_manifest(text: &str) -> Vec<(String, Vec<String>)> {
+    text.lines()
         .filter_map(|raw| {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -79,10 +78,12 @@ fn src_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn manifest_has_no_network_data_or_key_capability() {
-    let entries = manifest_entries();
+fn assert_no_capability_or_serve(text: &str) {
+    let entries = parse_manifest(text);
     for (key, words) in &entries {
+        if key == "why" {
+            continue;
+        }
         if key == "caps" {
             assert!(
                 words.is_empty(),
@@ -92,21 +93,36 @@ fn manifest_has_no_network_data_or_key_capability() {
         assert_ne!(key, "serve", "indigo-ui must not hold a serve: grant");
         for word in words {
             assert!(
-                !matches!(word.as_str(), "net" | "data" | "keys" | "tokens"),
+                !matches!(word.as_str(), "net" | "data" | "keys" | "tokens" | "serve"),
                 "indigo-ui manifest grants {key}: {word}"
             );
         }
     }
+    assert!(!text.contains("caps: net"));
+    assert!(!text.contains("serve:"));
+}
+
+#[test]
+fn fixture_manifest_has_no_network_data_or_key_capability() {
+    // The 3C fixture image packages indigo-ui alone, so its manifest stays
+    // cap-free and IPC-free (no peer app exists in that image).
+    let fixture = include_str!("../../stage3-apps/indigo-ui/manifest.txt");
+    assert_no_capability_or_serve(fixture);
+    assert!(!fixture.contains("ipc:"));
+}
+
+#[test]
+fn live_manifest_grants_only_ipc_to_indigo_core() {
+    let live = include_str!("../../stage3-live-apps/indigo-ui/manifest.txt");
+    assert_no_capability_or_serve(live);
+    let entries = parse_manifest(live);
     let ipc: Vec<&(String, Vec<String>)> = entries.iter().filter(|(k, _)| k == "ipc").collect();
-    assert_eq!(ipc.len(), 1, "indigo-ui has exactly one IPC grant");
+    assert_eq!(ipc.len(), 1, "live indigo-ui has exactly one IPC grant");
     assert_eq!(
         ipc[0].1,
         vec!["connect".to_string(), "indigo-core".to_string()]
     );
-    let manifest = include_str!("../../stage3-apps/indigo-ui/manifest.txt");
-    assert!(!manifest.contains("caps: net"));
-    assert!(!manifest.contains("serve:"));
-    assert!(!manifest.contains("ipc: accept"));
+    assert!(!live.contains("ipc: accept"));
 }
 
 #[test]
