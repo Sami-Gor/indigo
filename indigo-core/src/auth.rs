@@ -24,6 +24,8 @@
 #![forbid(unsafe_code)]
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 use crate::protocol::{
     self, MAX_HTTP_REQUEST_BODY, MAX_PATH, MAX_TOKEN, METHOD_GET, METHOD_POST, METHOD_PUT,
     MSG_HTTP_REQUEST,
@@ -126,7 +128,9 @@ impl AccessToken {
 
     /// The full `Authorization` header value: `Bearer <token>`.
     pub fn authorization_header_value(&self) -> Result<SecretString, AuthError> {
-        let mut v = String::with_capacity("Bearer ".len() + self.0.len());
+        // Temporary copy of the bearer header is extra zeroizing memory; the
+        // returned `SecretString` owns the caller-visible copy.
+        let mut v = Zeroizing::new(String::with_capacity("Bearer ".len() + self.0.len()));
         v.push_str("Bearer ");
         v.push_str(self.0.as_str());
         if v.len() > MAX_AUTHORIZATION_HEADER_LEN {
@@ -135,7 +139,7 @@ impl AccessToken {
                 max: MAX_AUTHORIZATION_HEADER_LEN,
             });
         }
-        SecretString::new(&v, MAX_AUTHORIZATION_HEADER_LEN)
+        SecretString::new(v.as_str(), MAX_AUTHORIZATION_HEADER_LEN)
             .map_err(|_| AuthError::HeaderTooLong { len: v.len(), max: MAX_AUTHORIZATION_HEADER_LEN })
     }
 
@@ -248,7 +252,7 @@ pub struct AuthorizedRequest {
     method: u8,
     path: String,
     auth_header: Option<SecretString>,
-    body: Vec<u8>,
+    body: Zeroizing<Vec<u8>>,
 }
 
 impl AuthorizedRequest {
@@ -267,7 +271,7 @@ impl AuthorizedRequest {
             RequestAuth::Bearer(token) => Some(token.authorization_header_value()?),
             RequestAuth::Unauthenticated => None,
         };
-        Ok(AuthorizedRequest { method, path, auth_header, body })
+        Ok(AuthorizedRequest { method, path, auth_header, body: Zeroizing::new(body) })
     }
 
     pub fn method(&self) -> u8 {
@@ -290,20 +294,22 @@ impl AuthorizedRequest {
 
     /// Render the HTTP `Authorization` header line (without CRLF) for a real
     /// wire request. `None` when the request is explicitly unauthenticated.
-    pub fn authorization_header_line(&self) -> Option<String> {
+    pub fn authorization_header_line(&self) -> Option<Zeroizing<String>> {
         self.auth_header
             .as_ref()
-            .map(|h| format!("Authorization: {}", h.as_str()))
+            .map(|h| Zeroizing::new(format!("Authorization: {}", h.as_str())))
     }
 
     /// Encode the bounded IPC v2 `HTTP_REQUEST` body (method, auth grant,
     /// path, body). For unauthenticated requests the grant length is zero.
-    pub fn to_ipc_http_request_body(&self) -> Result<Vec<u8>, AuthError> {
+    /// The returned buffer is zeroized on Drop.
+    pub fn to_ipc_http_request_body(&self) -> Result<Zeroizing<Vec<u8>>, AuthError> {
         let grant: &[u8] = match &self.auth_header {
             Some(h) => h.as_str().as_bytes(),
             None => &[],
         };
         protocol::encode_http_request_body(self.method, &self.path, grant, &self.body)
+            .map(Zeroizing::new)
             .map_err(|_| AuthError::Path("ipc encode rejected request"))
     }
 }
@@ -332,6 +338,7 @@ mod tests {
     use ruma::api::client::keys::upload_keys;
     use ruma::api::{MatrixVersion, OutgoingRequestExt, SupportedVersions};
     use std::collections::BTreeSet;
+    use zeroize::Zeroize;
 
     const VALID: &str = "syt_cp2_valid_token_9f3a";
 
@@ -397,10 +404,10 @@ mod tests {
         )
         .unwrap();
         let line = req.authorization_header_line().unwrap();
-        assert_eq!(line, format!("Authorization: Bearer {VALID}"));
+        assert_eq!(line.as_str(), format!("Authorization: Bearer {VALID}"));
         assert!(!line.contains("\r"));
         assert!(!line.contains("\n"));
-        assert_ne!(line, "Authorization: Bearer ");
+        assert_ne!(line.as_str(), "Authorization: Bearer ");
         let dbg = format!("{req:?}");
         assert!(!dbg.contains(VALID));
         assert!(dbg.contains("authenticated: true"));
@@ -479,5 +486,40 @@ mod tests {
         assert!(line.starts_with("Authorization: Bearer "));
         assert!(line.len() > "Authorization: Bearer ".len());
         assert!(!line.ends_with(' '));
+    }
+
+    #[test]
+    fn request_buffers_zeroize_and_wipe_on_explicit_zeroize() {
+        let tok = AccessToken::parse(VALID).unwrap();
+        let body_secret = br#"{"password":"pw-canary-m1"}"#.to_vec();
+        let mut req = AuthorizedRequest::build(
+            METHOD_POST,
+            "/_matrix/client/v3/login".to_string(),
+            RequestAuth::Bearer(&tok),
+            body_secret.clone(),
+        )
+        .unwrap();
+        // The stored request body is zeroizing and can be explicitly wiped.
+        assert!(req.body.windows(body_secret.len()).any(|w| w == body_secret));
+        req.body.zeroize();
+        assert!(req.body.iter().all(|&b| b == 0), "request body must wipe");
+
+        // The encoded IPC body is returned in a Zeroizing buffer.
+        let mut encoded = req.to_ipc_http_request_body().unwrap();
+        assert!(encoded.windows(VALID.len()).any(|w| w == VALID.as_bytes()));
+        encoded.zeroize();
+        assert!(encoded.iter().all(|&b| b == 0), "encoded request must wipe");
+
+        // The Authorization header line is a Zeroizing String.
+        let mut line = req.authorization_header_line().unwrap();
+        assert!(line.contains(VALID));
+        line.zeroize();
+        assert!(line.as_bytes().iter().all(|&b| b == 0), "header line must wipe");
+
+        // The token's own Authorization header value wipes on request/helper.
+        let mut header = tok.authorization_header_value().unwrap();
+        assert_eq!(header.as_str(), format!("Bearer {VALID}"));
+        assert!(header.wipe_and_check());
+        assert!(header.is_wiped());
     }
 }

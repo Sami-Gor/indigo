@@ -28,7 +28,7 @@ residual limits.
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
 |---|---|---|---|
 | `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` only; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app) |
-| `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing memory |
+| `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
 | `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; renders deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented (shared sanitized `ViewModel` type and read-only core accessor `indigo_core::view::view_model` exist). 3C layout/input verified on the emulator; full handset sign-off pending |
 
 The two apps talk over `/dev/violet/ipc/connect/indigo-net` ↔
@@ -50,14 +50,22 @@ dependency at all.
   capability-scoped IPC channel; a frame whose `session_seq` is not strictly
   greater than the last accepted value is rejected without advancing the
   receiver.
-- Inbound plaintext IPC payloads (`Message.body`, `RawFrame.data`,
-  `Partial.buf`, `HttpReply.body`) are wrapped in `Zeroizing` and wiped on
-  drop and on parser reset/error paths.
+- IPC and request/response buffers that carry plaintext or secrets
+  (`Message.body`, `RawFrame.data`, `Partial.buf`, `HttpReply.body`,
+  protocol frames, `AuthorizedRequest` bodies/header lines, HTTP request heads
+  and raw/decoded HTTP response bodies) are wrapped in `Zeroizing` or wiped
+  explicitly on drop, parser reset, early returns and read/write error paths.
+  This is heap-hygiene hardening; swap, core dumps and allocator copies are
+  outside its guarantee.
 - Session rollback protection: the encrypted `session.enc` carries an epoch
   paired with `/data/indigo-core/session-epoch`; on load the record is bumped
   and fsynced via atomic rename before the epoch file is updated and fsynced,
   so a crash leaves the record ahead rather than behind and fails closed
-  against rollback.
+  against rollback. A fresh root (no `session.enc`/`session-key.enc`)
+  initializes `session-epoch` to `0` explicitly; if session or key material
+  exists but `session-epoch` is missing, loading fails closed with
+  `E_STORE_CORRUPT` (`session_epoch_missing`). A consistent whole-volume
+  rollback of `/data` remains outside this in-app check.
 - Stage progression is held at **host-side Stage 3**: jittered sync backoff,
   encrypted capped outbound queue, stable transaction ids with retry
   classification and privacy defaults in `indigo-core`. The minimal
@@ -67,7 +75,7 @@ dependency at all.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 97, indigo-net 37, indigo-ui 10**
+- Verified baseline: suites **indigo-core 104, indigo-net 40, indigo-ui 10**
   (0 failed); `Cargo.lock` has 285 packages and builds use `--locked`.
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
@@ -121,7 +129,7 @@ dependency at all.
     (ephemeral X25519 + HKDF-SHA256 via vodozemac), explicit-only
     device/cross-signing trust, and a QEMU two-boot round-trip proving trust
     and `next_batch` survive reboot.
-  - **Closeout:** AC1–AC8 met; suites **indigo-core 97, indigo-net 37**;
+  - **Closeout:** AC1–AC8 met; suites **indigo-core 104, indigo-net 40**;
     saved guest-log secret scans and `/data` plaintext scans report 0 hits.
 - **Stage 3 — merged, host-side (device execution still open):** jittered
   sync backoff, encrypted capped outbound queue, stable transaction ids with
@@ -173,7 +181,7 @@ closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
 
 > Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
 > `cargo test --locked`
-> Runs the host test suites (indigo-core 97, indigo-net 37, indigo-ui 10).
+> Runs the host test suites (indigo-core 104, indigo-net 40, indigo-ui 10).
 > Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`
@@ -247,19 +255,27 @@ homeserver and its checks are documented in
   validated before allocation; failures close.
 - **Accepted limit — bearer token in `indigo-net`:** because `indigo-net`
   terminates TLS, it transiently holds the bearer access token (in the
-  `Authorization: Bearer …` header for each proxied request and in a zeroizing
-  buffer for the active sync/session request, plus per-request grants) and the
+  `Authorization: Bearer …` header for each proxied request and in zeroizing
+  buffers for the active sync/session request and per-request grants) and the
   login password inside the login request body. Neither is ever persisted or
-  logged; they are wiped on completion, `SYNC_STOP` and exit. The canonical
+  logged; the copies we allocate (request bodies/headers, parsed request
+  fields, raw/decoded HTTP responses and protocol frames) are zeroized on
+  completion, error paths, `SYNC_STOP` and exit. This is heap-hygiene hardening,
+  not an absolute guarantee: swap, core dumps and allocator/kernel copies are
+  outside it; verification remains QEMU AArch64 only and handset gates remain
+  open. The canonical
   access token lives in `indigo-core` (memory, and encrypted in the session
   record created in CP2 and restored from CP3 onward). E2EE private keys (identity, one-time, Olm/Megolm,
   cross-signing) and decrypted plaintext never leave `indigo-core`; net sees
   Matrix metadata and ciphertext envelopes only, and every token grant is
   capped at `MAX_TOKEN` = 1,024 bytes.
 - **At rest:** encrypted `SqliteCryptoStore` and `StoreCipher` session record
-  under `/data/indigo-core`; wrong-passphrase, tampered and missing state fail
-  closed; `/data` is scanned in the QEMU tests for plaintext leaks; a
-  single-instance guard prevents concurrent store access.
+  under `/data/indigo-core`; wrong-passphrase, tampered, missing and rolled-back
+  state fail closed; a fresh root initializes `session-epoch` to `0` and a
+  missing epoch with existing session/key material fails closed
+  (`E_STORE_CORRUPT session_epoch_missing`); `/data` is scanned in the QEMU
+  tests for plaintext leaks; a single-instance guard prevents concurrent store
+  access. Whole-volume rollback of `/data` remains outside this in-app check.
 - **Logs:** guest logs are scanned for canary bodies, passwords, the unlock
   passphrase, token prefixes, `Authorization`/`Bearer`, SAS secrets and
   `matrix.org` — zero hits at CP1/CP2/CP3/CP4; the CP4 guest `/data` plaintext

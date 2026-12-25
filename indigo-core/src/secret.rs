@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 use crate::framing::FrameError;
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub struct SecretBuffer(Vec<u8>);
 
@@ -19,9 +19,11 @@ impl SecretBuffer {
         Ok(SecretBuffer(v))
     }
     /// Take ownership of an existing bounded buffer (no copy; wiped in place).
-    pub fn from_vec(v: Vec<u8>, max: usize) -> Result<Self, FrameError> {
+    pub fn from_vec(mut v: Vec<u8>, max: usize) -> Result<Self, FrameError> {
         if v.len() > max {
-            return Err(FrameError::TooLarge { len: v.len(), max });
+            let len = v.len();
+            v.zeroize();
+            return Err(FrameError::TooLarge { len, max });
         }
         Ok(SecretBuffer(v))
     }
@@ -114,6 +116,21 @@ impl fmt::Display for SecretString {
     }
 }
 
+/// Zeroizing buffer passed to `StoreCipher::encrypt_value_data` so the
+/// plaintext serialization temporary is wiped via `Drop` even if encryption
+/// returns an error before the crate's own `zeroiize()` call.
+pub(crate) struct EncryptableBuffer(pub(crate) Zeroizing<Vec<u8>>);
+
+impl matrix_sdk_store_encryption::EncryptableValue for EncryptableBuffer {
+    fn as_bytes(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    fn zeroiize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +164,17 @@ mod tests {
         assert!(s.wipe_and_check());
         assert!(s.is_wiped());
         assert!(SecretString::new(canary, 4).is_err());
+    }
+
+    #[test]
+    fn encryptable_buffer_zeroizes_and_oversize_from_vec_rejects() {
+        use matrix_sdk_store_encryption::EncryptableValue;
+        let mut b = EncryptableBuffer(Zeroizing::new(b"encryptable-canary".to_vec()));
+        assert_eq!(b.as_bytes(), b"encryptable-canary");
+        b.zeroiize();
+        assert!(b.as_bytes().iter().all(|&x| x == 0));
+
+        let err = SecretBuffer::from_vec(b"oversize-secret-canary".to_vec(), 4).unwrap_err();
+        assert!(matches!(err, FrameError::TooLarge { .. }));
     }
 }

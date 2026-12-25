@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 pub const MAX_HTTP_RESPONSE: usize = 128 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +50,43 @@ impl fmt::Display for HttpError {
 pub struct HttpResponse {
     pub status: u16,
     pub location: Option<String>,
-    pub body: Vec<u8>,
+    /// Decoded response body; wiped on Drop.
+    pub body: Zeroizing<Vec<u8>>,
+}
+
+/// Parsed `HTTP_REQUEST` IPC body fields. `auth` (bearer grant) and `payload`
+/// (request body, e.g. login password / ciphertext) are zeroizing buffers.
+pub struct ParsedHttpRequest {
+    pub method: u8,
+    pub path: String,
+    pub auth: Zeroizing<Vec<u8>>,
+    pub payload: Zeroizing<Vec<u8>>,
+}
+
+/// Parse the bounded `HTTP_REQUEST` IPC body layout:
+/// `method u8 || auth_len u16 || path_len u16 || path || auth || body`.
+/// Lengths are checked before allocating; the auth and payload copies are
+/// returned in zeroizing buffers.
+pub fn parse_request_body(body: &[u8]) -> Result<ParsedHttpRequest, &'static str> {
+    if body.len() < 5 {
+        return Err("HTTP_REQUEST shorter than header");
+    }
+    let method = body[0];
+    let auth_len = u16::from_be_bytes([body[1], body[2]]) as usize;
+    let path_len = u16::from_be_bytes([body[3], body[4]]) as usize;
+    if auth_len > crate::protocol::MAX_TOKEN || path_len == 0 || path_len > crate::protocol::MAX_PATH {
+        return Err("HTTP_REQUEST field length");
+    }
+    let fixed = 5 + auth_len + path_len;
+    if body.len() < fixed {
+        return Err("HTTP_REQUEST truncated");
+    }
+    let path = std::str::from_utf8(&body[5..5 + path_len])
+        .map_err(|_| "HTTP_REQUEST path not utf8")?
+        .to_string();
+    let auth = Zeroizing::new(body[5 + path_len..fixed].to_vec());
+    let payload = Zeroizing::new(body[fixed..].to_vec());
+    Ok(ParsedHttpRequest { method, path, auth, payload })
 }
 
 /// Parse a complete raw HTTP/1.x response. `max_body` bounds the decoded body;
@@ -105,15 +143,17 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
         return Err(HttpError::Redirect { status, location });
     }
     let raw_body = &raw[header_end + 4..];
-    let decoded: Vec<u8> = if chunked {
+    let decoded: Zeroizing<Vec<u8>> = if chunked {
         decode_chunked(raw_body, max_body)?
     } else if let Some(cl) = content_length {
         if raw_body.len() < cl {
             return Err(HttpError::BadContentLength);
         }
-        raw_body[..cl].to_vec()
+        let mut out = Zeroizing::new(Vec::with_capacity(cl));
+        out.extend_from_slice(&raw_body[..cl]);
+        out
     } else {
-        raw_body.to_vec()
+        Zeroizing::new(raw_body.to_vec())
     };
     if decoded.len() > max_body {
         return Err(HttpError::BodyTooLarge { len: decoded.len(), max: max_body });
@@ -123,9 +163,10 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
 
 /// Decode a bounded `Transfer-Encoding: chunked` body (strict chunk syntax:
 /// hex size, CRLF, data, CRLF; a zero-size chunk ends the body; optional
-/// trailers are ignored). Never exceeds `max_body` bytes.
-pub fn decode_chunked(body: &[u8], max_body: usize) -> Result<Vec<u8>, HttpError> {
-    let mut out = Vec::new();
+/// trailers are ignored). Never exceeds `max_body` bytes. The decoded buffer
+/// is zeroized on Drop.
+pub fn decode_chunked(body: &[u8], max_body: usize) -> Result<Zeroizing<Vec<u8>>, HttpError> {
+    let mut out = Zeroizing::new(Vec::new());
     let mut pos = 0usize;
     loop {
         let line_end = body[pos..]
@@ -184,7 +225,7 @@ pub fn build_request_head(
     host: &str,
     auth_grant: Option<&[u8]>,
     body_len: usize,
-) -> Result<String, RequestBuildError> {
+) -> Result<Zeroizing<String>, RequestBuildError> {
     if !matches!(method, "GET" | "POST" | "PUT") {
         return Err(RequestBuildError::BadMethod);
     }
@@ -218,10 +259,11 @@ pub fn build_request_head(
                 return Err(RequestBuildError::BadBearerToken);
             }
             // Constructed from validated ASCII only; no CR/LF/control bytes.
-            Some(String::from_utf8(grant.to_vec()).map_err(|_| RequestBuildError::BadBearerToken)?)
+            let auth = std::str::from_utf8(grant).map_err(|_| RequestBuildError::BadBearerToken)?;
+            Some(Zeroizing::new(auth.to_string()))
         }
     };
-    let mut head = String::new();
+    let mut head = Zeroizing::new(String::new());
     head.push_str(method);
     head.push(' ');
     head.push_str(path);
@@ -246,6 +288,7 @@ pub fn build_request_head(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zeroize::Zeroize;
 
     #[test]
     fn request_head_rejects_empty_and_whitespace_bearer_tokens() {
@@ -314,7 +357,7 @@ mod tests {
         let r = raw(200, "Content-Type: application/json\r\n", body);
         let got = parse_response(&r, 64 * 1024).unwrap();
         assert_eq!(got.status, 200);
-        assert_eq!(got.body, body.as_bytes());
+        assert_eq!(got.body.as_slice(), body.as_bytes());
         assert_eq!(got.location, None);
     }
 
@@ -359,7 +402,7 @@ mod tests {
         // declared length.
         let r = raw(200, "Content-Length: 2\r\n", "{}trailing");
         let got = parse_response(&r, 64).unwrap();
-        assert_eq!(got.body, b"{}");
+        assert_eq!(got.body.as_slice(), b"{}");
         // Short Content-Length fails closed.
         let r = raw(200, "Content-Length: 10\r\n", "{}");
         assert_eq!(parse_response(&r, 64).unwrap_err(), HttpError::BadContentLength);
@@ -367,7 +410,7 @@ mod tests {
         let chunked = "7\r\n{\"a\":1}\r\n1\r\n \r\n0\r\n\r\n";
         let r = raw(200, "Transfer-Encoding: chunked\r\n", chunked);
         let got = parse_response(&r, 64).unwrap();
-        assert_eq!(got.body, b"{\"a\":1} ");
+        assert_eq!(got.body.as_slice(), b"{\"a\":1} ");
         // Oversize chunked body is bounded.
         let big = format!("10\r\n{}\r\n0\r\n\r\n", "a".repeat(16));
         let r = raw(200, "Transfer-Encoding: chunked\r\n", &big);
@@ -380,7 +423,7 @@ mod tests {
         // A chunk with extension parameters is accepted.
         let ext = "1;foo=bar\r\na\r\n0\r\n\r\n";
         let r = raw(200, "Transfer-Encoding: chunked\r\n", ext);
-        assert_eq!(parse_response(&r, 64).unwrap().body, b"a");
+        assert_eq!(parse_response(&r, 64).unwrap().body.as_slice(), b"a");
     }
 
     #[test]
@@ -397,7 +440,7 @@ mod tests {
         }
         // Exact Content-Length still parses cleanly.
         let r = raw(200, "Content-Length: 2\r\n", "{}");
-        assert_eq!(parse_response(&r, 4096).unwrap().body, b"{}");
+        assert_eq!(parse_response(&r, 4096).unwrap().body.as_slice(), b"{}");
         // A truncated chunked body (no terminating zero-size chunk, or a
         // chunk cut short) must hard-error too.
         for body in ["5\r\nhello\r\n3\r\nabc", "5\r\nhel", "5\r\nhello\r\n"] {
@@ -422,5 +465,61 @@ mod tests {
         assert_eq!(parse_response(&r, 64), Err(HttpError::BadStatusLine));
         let r = b"HTTP/1.1 200 \xff\r\n\r\n".to_vec();
         assert_eq!(parse_response(&r, 64), Err(HttpError::StatusLineNotUtf8));
+    }
+
+    #[test]
+    fn request_head_and_response_buffers_are_zeroizing_and_wipe() {
+        let mut head = build_request_head(
+            "POST",
+            "/_matrix/client/v3/login",
+            "indigo.invalid",
+            Some(b"Bearer head-token-canary"),
+            2,
+        )
+        .unwrap();
+        assert!(head.contains("Bearer head-token-canary"));
+        head.zeroize();
+        assert!(head.as_bytes().iter().all(|&b| b == 0), "request head must wipe");
+
+        let r = raw(200, "Content-Length: 21\r\n", "token=response-canary");
+        let mut got = parse_response(&r, 64).unwrap();
+        assert_eq!(got.body.as_slice(), b"token=response-canary");
+        got.body.zeroize();
+        assert!(got.body.iter().all(|&b| b == 0), "response body must wipe");
+    }
+
+    #[test]
+    fn parsed_request_body_fields_are_zeroizing_and_wipe() {
+        let auth = b"Bearer parser-token-canary";
+        let body_text: &[u8] = br#"{"password":"pw-parser-canary"}"#;
+        let path = b"/_matrix/client/v3/login";
+        let mut raw_body = Vec::new();
+        raw_body.push(crate::protocol::METHOD_POST);
+        raw_body.extend_from_slice(&(auth.len() as u16).to_be_bytes());
+        raw_body.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        raw_body.extend_from_slice(path);
+        raw_body.extend_from_slice(auth);
+        raw_body.extend_from_slice(body_text);
+
+        let mut parsed = parse_request_body(&raw_body).unwrap();
+        assert_eq!(parsed.method, crate::protocol::METHOD_POST);
+        assert_eq!(parsed.path, "/_matrix/client/v3/login");
+        assert_eq!(parsed.auth.as_slice(), auth);
+        assert_eq!(parsed.payload.as_slice(), body_text);
+        parsed.auth.zeroize();
+        parsed.payload.zeroize();
+        assert!(parsed.auth.iter().all(|&b| b == 0), "auth must wipe");
+        assert!(parsed.payload.iter().all(|&b| b == 0), "payload must wipe");
+
+        // Lengths are checked before allocation/copy; malformed layouts fail.
+        for bad in [
+            &b""[..],
+            &b"\x02"[..],
+            &b"\x02\x00\x00\x00\x01"[..],
+            &b"\x02\x04\x01\x00\x01/"[..],
+            &b"\x02\x00\x00\x00\x01\xff"[..],
+        ] {
+            assert!(parse_request_body(bad).is_err());
+        }
     }
 }

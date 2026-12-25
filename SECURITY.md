@@ -93,8 +93,15 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 - The encrypted `session.enc` record carries an `epoch` field, paired with the
   plaintext counter `/data/indigo-core/session-epoch`.
+- On a fresh root (neither `session.enc` nor `session-key.enc` exists),
+  `session-epoch` is initialized explicitly to `0` using the atomic write
+  helper. If session or key material exists while `session-epoch` is missing,
+  reads/loads fail closed with
+  `StoreError::Corrupt("session_epoch_missing")`; they never fall back to `0`.
 - On load, the claimed epoch must be strictly greater than the stored epoch;
-  otherwise the load fails closed with `StoreError::Corrupt("session_rollback")`.
+  a lower or equal value fails closed with
+  `StoreError::Corrupt("session_rollback")`. The stored epoch is never
+  decreased.
 - Both writes use atomic rename with file and directory fsync
   (`atomic_write`). The order is deliberate: on load, `session.enc` is first
   bumped (epoch + 1) and fsynced via atomic rename, **then**
@@ -105,15 +112,25 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   and the invariant fails closed against rollback. An overflow of the epoch
   counter also fails closed.
 - Scope note: this detects rollback of `session.enc` while `session-epoch`
-  stays at the newer value. Rolling the whole `/data` volume back to an older
-  snapshot that contains both files consistently is outside what this in-app
-  check can observe.
+  stays at the newer value. The epoch file is plaintext and not
+  cryptographically authenticated; its integrity relies on the
+  `/data/indigo-core` boundary. Rolling the whole `/data` volume back to an
+  older snapshot that contains both files consistently is outside what this
+  in-app check can observe.
 
 ### Memory hygiene
 
 - Inbound plaintext IPC payloads are wrapped in `Zeroizing<Vec<u8>>` (from the
   `zeroize` crate) and wiped on drop: `Message.body`, `RawFrame.data`,
   `Partial.buf` (the reassembly buffer), and `HttpReply.body`.
+- Outbound and serialization buffers follow the same rule: IPC frames returned
+  by `encode_message`/written by `write_message`, `AuthorizedRequest` bodies,
+  encoded IPC request bodies and Authorization header lines, the temporary
+  `Bearer` header copy, HTTP request heads, parsed `HTTP_REQUEST` auth/payload
+  fields, raw/decoded HTTP response buffers, and session/config/outbox
+  serialization temporaries are held in `Zeroizing` buffers or wiped with
+  explicit `zeroize()`. Early returns, read/write errors, parser resets and
+  `SYNC_STOP` drop these buffers after wiping.
 - On parser reset and error paths, `Reassembler::reset` wipes the partially
   buffered plaintext in place before releasing the buffer, so rejected or
   aborted frames do not leave plaintext in the reassembler's heap buffer.
@@ -121,8 +138,10 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   session plaintext is zeroized after parsing, and SAS bytes are kept in
   `Zeroizing`.
 - This is heap-hygiene hardening, not an absolute guarantee: it does not cover
-  copies made by the kernel, the IPC transport, the peer process, or
-  intermediate allocations during buffer growth.
+  copies made by the kernel, the IPC transport, the peer process, swap, core
+  dumps, allocator behaviour, or intermediate allocations/serde temporaries
+  during buffer growth or parsing. Verification is QEMU AArch64 only; the
+  Stage 3 handset gates remain open.
 
 ## Out of Scope
 
