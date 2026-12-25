@@ -19,6 +19,7 @@ mod stage1 {
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use zeroize::Zeroizing;
 
     const NAMESERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 53);
     const IPC_LISTEN: &str = "/dev/violet/ipc/listen/indigo-net";
@@ -62,7 +63,7 @@ mod stage1 {
 
     struct FetchOk {
         status: u16,
-        body: Vec<u8>,
+        body: Zeroizing<Vec<u8>>,
         tls_version: String,
         peer: SocketAddr,
     }
@@ -180,7 +181,7 @@ mod stage1 {
         if ok.body.len() > MAX_RESPONSE_BODY {
             return fail(E_FRAME, "HTTP body exceeds bounded IPC response cap");
         }
-        let response_payload = match framing::encode_response(ok.status, &ok.body) {
+        let response_payload = match framing::encode_response(ok.status, ok.body.as_slice()) {
             Ok(p) => p,
             Err(e) => return fail(E_FRAME, &format!("encode response: {e}")),
         };
@@ -286,13 +287,13 @@ mod stage1 {
             .map_err(|e| FetchError::Http(format!("request write: {e}")))?;
         let http_deadline = Instant::now() + HTTP_TIMEOUT;
         let _ = tls.sock.set_read_timeout(Some(HTTP_TIMEOUT));
-        let mut response = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut response = Zeroizing::new(Vec::new());
+        let mut buf = Zeroizing::new([0u8; 4096]);
         loop {
             if Instant::now() >= http_deadline {
                 return Err(FetchError::Http("response deadline exceeded".to_string()));
             }
-            match tls.read(&mut buf) {
+            match tls.read(&mut buf[..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     response.extend_from_slice(&buf[..n]);
@@ -306,7 +307,7 @@ mod stage1 {
         }
         // Bounded parse: any 3xx (redirect, e.g. 302 to 127.0.0.1 or
         // 169.254.169.254) is refused and never followed or re-resolved.
-        let parsed = match http::parse_response(&response, MAX_RESPONSE_BODY) {
+        let parsed = match http::parse_response(response.as_slice(), MAX_RESPONSE_BODY) {
             Ok(p) => p,
             Err(HttpError::Redirect { status, location }) => {
                 return Err(FetchError::Redirect { status, location });
@@ -679,7 +680,8 @@ mod stage2_cp3 {
     //! `/etc/indigo/test-config.json`; `matrix.org` is never accepted. The
     //! egress guard, TLS 1.3-only and redirect refusal stay active; the
     //! bearer token/password exist only transiently in zeroizing buffers and
-    //! are never logged.
+    //! are never logged. All copies (parsed request, request head, raw
+    //! response, decoded body, response frame) are wiped on drop/error paths.
     use indigo_net::egress::{self, block_reason};
     use indigo_net::http::{self, HttpError, MAX_HTTP_RESPONSE};
     use indigo_net::{dns, policy, protocol, testcfg};
@@ -690,7 +692,7 @@ mod stage2_cp3 {
     use std::process::ExitCode;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
 
     const NAMESERVER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 53);
     const IPC_LISTEN: &str = "/dev/violet/ipc/listen/indigo-net";
@@ -722,38 +724,9 @@ mod stage2_cp3 {
         ExitCode::from(code)
     }
 
-    struct ParsedHttpRequest {
-        method: u8,
-        path: String,
-        auth: Vec<u8>,
-        payload: Vec<u8>,
-    }
-
-    fn parse_http_request(body: &[u8]) -> Result<ParsedHttpRequest, &'static str> {
-        if body.len() < 5 {
-            return Err("HTTP_REQUEST shorter than header");
-        }
-        let method = body[0];
-        let auth_len = u16::from_be_bytes([body[1], body[2]]) as usize;
-        let path_len = u16::from_be_bytes([body[3], body[4]]) as usize;
-        if auth_len > protocol::MAX_TOKEN || path_len == 0 || path_len > protocol::MAX_PATH {
-            return Err("HTTP_REQUEST field length");
-        }
-        let fixed = 5 + auth_len + path_len;
-        if body.len() < fixed {
-            return Err("HTTP_REQUEST truncated");
-        }
-        let path = std::str::from_utf8(&body[5..5 + path_len])
-            .map_err(|_| "HTTP_REQUEST path not utf8")?
-            .to_string();
-        let auth = body[5 + path_len..fixed].to_vec();
-        let payload = body[fixed..].to_vec();
-        Ok(ParsedHttpRequest { method, path, auth, payload })
-    }
-
     struct FetchOk {
         status: u16,
-        body: Vec<u8>,
+        body: Zeroizing<Vec<u8>>,
     }
 
     fn read_bounded_line<R: Read>(r: &mut R, max: usize, out: &mut Vec<u8>) -> std::io::Result<()> {
@@ -834,15 +807,16 @@ mod stage2_cp3 {
             .and_then(|_| if body.is_empty() { Ok(()) } else { tls.write_all(body) })
             .and_then(|_| tls.flush())
             .map_err(|e| (E_HTTP, format!("request write: {e}")))?;
+        drop(head);
         let http_deadline = Instant::now() + HTTP_TIMEOUT;
         let _ = tls.sock.set_read_timeout(Some(HTTP_TIMEOUT));
-        let mut response = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut response = Zeroizing::new(Vec::new());
+        let mut buf = Zeroizing::new([0u8; 4096]);
         loop {
             if Instant::now() >= http_deadline {
                 return Err((E_HTTP, "response deadline exceeded".to_string()));
             }
-            match tls.read(&mut buf) {
+            match tls.read(&mut buf[..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     response.extend_from_slice(&buf[..n]);
@@ -859,7 +833,7 @@ mod stage2_cp3 {
                 Err(e) => return Err((E_HTTP, format!("response read: {e}"))),
             }
         }
-        let parsed = match http::parse_response(&response, MAX_RESPONSE_BODY) {
+        let parsed = match http::parse_response(response.as_slice(), MAX_RESPONSE_BODY) {
             Ok(p) => p,
             Err(HttpError::Redirect { status, .. }) => {
                 return Err((E_HTTP, format!("redirect refused status={status}")));
@@ -1016,7 +990,7 @@ mod stage2_cp3 {
             };
             match msg.msg_type {
                 protocol::MSG_HTTP_REQUEST => {
-                    let parsed = match parse_http_request(&msg.body) {
+                    let mut parsed = match http::parse_request_body(&msg.body) {
                         Ok(p) => p,
                         Err(e) => {
                             msg.body.zeroize();
@@ -1053,19 +1027,18 @@ mod stage2_cp3 {
                         Ok(mut ok) => {
                             let status = ok.status;
                             let body_bytes = ok.body.len();
-                            let mut out = Vec::with_capacity(2 + ok.body.len());
+                            let mut out = Zeroizing::new(Vec::with_capacity(2 + ok.body.len()));
                             out.extend_from_slice(&status.to_be_bytes());
-                            out.extend_from_slice(&ok.body);
+                            out.extend_from_slice(ok.body.as_slice());
                             let wrote = protocol::write_message(
                                 &mut writer,
                                 &mut tx_seq,
                                 protocol::MSG_HTTP_RESPONSE,
                                 msg.request_id,
-                                &out,
+                                out.as_slice(),
                             );
                             out.zeroize();
                             ok.body.zeroize();
-                            let mut parsed = parsed;
                             // Room-send paths carry the throwaway room id and
                             // txn id; log the shape only, never those ids.
                             let logged_path = if parsed.path.contains("/send/") {
@@ -1086,6 +1059,8 @@ mod stage2_cp3 {
                             );
                         }
                         Err((code, detail)) => {
+                            // `parsed` (Zeroizing auth/payload) drops and wipes
+                            // on this early return.
                             println!("indigo-net: http_request_failed path={} code={} detail={}", parsed.path, code, detail);
                             return fail(code, &detail);
                         }
