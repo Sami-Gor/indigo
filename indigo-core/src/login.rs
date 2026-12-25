@@ -196,8 +196,11 @@ pub fn parse_test_config(bytes: &mut Vec<u8>) -> Result<TestConfig, LoginError> 
     }
     let parsed: Result<RawTestConfig, _> = serde_json::from_slice(bytes);
     bytes.zeroize();
-    let raw = parsed.map_err(|_| LoginError::BadConfig)?;
-    validate_homeserver(&raw.hostname)?;
+    let mut raw = parsed.map_err(|_| LoginError::BadConfig)?;
+    if let Err(e) = validate_homeserver(&raw.hostname) {
+        wipe_raw_test_config(&mut raw);
+        return Err(e);
+    }
     if !valid_credential(&raw.username)
         || raw.password.is_empty()
         || raw.password.len() > MAX_CREDENTIAL_LEN
@@ -209,9 +212,7 @@ pub fn parse_test_config(bytes: &mut Vec<u8>) -> Result<TestConfig, LoginError> 
         || raw.ca_cert.len() > 255
         || raw.canary_message.len() > 4096
     {
-        let mut raw = raw;
-        raw.password.zeroize();
-        raw.unlock_passphrase.zeroize();
+        wipe_raw_test_config(&mut raw);
         return Err(LoginError::BadCredential);
     }
     Ok(TestConfig {
@@ -223,6 +224,12 @@ pub fn parse_test_config(bytes: &mut Vec<u8>) -> Result<TestConfig, LoginError> 
         canary_message: raw.canary_message,
         ca_cert: raw.ca_cert,
     })
+}
+
+/// Zeroize the secret fields of a parsed raw test config on validation error.
+fn wipe_raw_test_config(raw: &mut RawTestConfig) {
+    raw.password.zeroize();
+    raw.unlock_passphrase.zeroize();
 }
 
 /// Read the test config from `path` (bounded), wiping the raw file buffer.
@@ -417,6 +424,25 @@ mod tests {
         let mut big = vec![b'a'; MAX_TEST_CONFIG_BYTES + 1];
         assert_eq!(parse_test_config(&mut big).unwrap_err(), LoginError::TooLarge);
         assert!(big.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn raw_test_config_wipe_helper_zeroizes_secrets() {
+        let mut raw = RawTestConfig {
+            hostname: "indigo-hs.test".to_string(),
+            username: "throwaway-user".to_string(),
+            password: "pw-secret-value-XYZ".to_string(),
+            unlock_passphrase: "unlock-secret-value-ABC".to_string(),
+            room_id: "!room:indigo-hs.test".to_string(),
+            canary_message: "CANARY-BODY-DO-NOT-LOG".to_string(),
+            ca_cert: "/etc/ssl/certs/ca-certificates.crt".to_string(),
+        };
+        wipe_raw_test_config(&mut raw);
+        assert!(raw.password.bytes().all(|b| b == 0), "password must wipe");
+        assert!(
+            raw.unlock_passphrase.bytes().all(|b| b == 0),
+            "unlock passphrase must wipe"
+        );
     }
 
     #[test]

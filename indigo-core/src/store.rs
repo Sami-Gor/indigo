@@ -34,11 +34,11 @@ use matrix_sdk_sqlite::{OpenStoreError, SqliteCryptoStore, SqliteStoreConfig, Sy
 use matrix_sdk_store_encryption::StoreCipher;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::{AccessToken, AuthError};
 use crate::machine::{CoreMachine, MachineError};
-use crate::secret::SecretString;
+use crate::secret::{EncryptableBuffer, SecretString};
 
 pub const STORE_ROOT: &str = "/data/indigo-core";
 pub const CRYPTO_DIR_NAME: &str = "crypto";
@@ -117,11 +117,10 @@ impl From<MachineError> for StoreError {
 /// Returns a zeroizing `SecretString`; never logs the contents.
 pub fn read_unlock_passphrase(path: &Path) -> Result<SecretString, StoreError> {
     let mut f = File::open(path).map_err(|_| StoreError::Missing("passphrase_file"))?;
-    let mut buf = Vec::new();
+    let mut buf = Zeroizing::new(Vec::new());
     let mut take = (&mut f).take((MAX_PASSPHRASE_LEN + 4) as u64);
     take.read_to_end(&mut buf).map_err(|_| StoreError::Io("passphrase_read"))?;
     if buf.len() > MAX_PASSPHRASE_LEN + 2 {
-        buf.zeroize();
         return Err(StoreError::Corrupt("passphrase_too_long"));
     }
     if buf.last() == Some(&b'\n') {
@@ -131,19 +130,14 @@ pub fn read_unlock_passphrase(path: &Path) -> Result<SecretString, StoreError> {
         buf.pop();
     }
     if buf.is_empty() || buf.len() > MAX_PASSPHRASE_LEN {
-        buf.zeroize();
         return Err(StoreError::Corrupt("passphrase_bad_length"));
     }
     if buf.iter().any(|b| *b < 0x20 || *b == 0x7f) {
-        buf.zeroize();
         return Err(StoreError::Corrupt("passphrase_control"));
     }
-    let mut owned = match std::str::from_utf8(&buf) {
+    let mut owned = match std::str::from_utf8(buf.as_slice()) {
         Ok(s) => s.to_string(),
-        Err(_) => {
-            buf.zeroize();
-            return Err(StoreError::Corrupt("passphrase_utf8"));
-        }
+        Err(_) => return Err(StoreError::Corrupt("passphrase_utf8")),
     };
     buf.zeroize();
     let out = SecretString::new(&owned, MAX_PASSPHRASE_LEN)
@@ -423,9 +417,10 @@ fn write_session_record(
         access_token: session.access_token.as_str(),
         identity_hash: &session.identity_hash,
     };
-    let mut json = serde_json::to_vec(&out).map_err(|_| StoreError::Crypto("session_serialize"))?;
-    let encrypted = cipher.encrypt_value_data(std::mem::take(&mut json)); // zeroizes its argument on success
-    json.zeroize();
+    let json = Zeroizing::new(
+        serde_json::to_vec(&out).map_err(|_| StoreError::Crypto("session_serialize"))?,
+    );
+    let encrypted = cipher.encrypt_value_data(EncryptableBuffer(json));
     let encrypted = encrypted.map_err(|_| StoreError::Crypto("session_encrypt"))?;
     let bytes = serde_json::to_vec(&encrypted).map_err(|_| StoreError::Crypto("session_wrap"))?;
     atomic_write(root, SESSION_FILE_NAME, &bytes)
@@ -487,19 +482,19 @@ pub fn load_session(root: &Path, passphrase: &SecretString) -> Result<Session, S
         .map_err(|_| StoreError::Unlock("tampered_session"))?;
     let parsed: Result<SessionIn, _> = serde_json::from_slice(&plain);
     plain.zeroize();
-    let parsed = parsed.map_err(|_| StoreError::Unlock("tampered_session_json"))?;
+    let mut parsed = parsed.map_err(|_| StoreError::Unlock("tampered_session_json"))?;
+    // Move the raw token into a Zeroizing buffer immediately so every early
+    // return below wipes it (version, length, token-syntax, session-validation).
+    let mut raw_token = Zeroizing::new(std::mem::take(&mut parsed.access_token));
     if parsed.version != 1 {
         return Err(StoreError::Corrupt("session_version"));
     }
-    let token = SecretString::new(&parsed.access_token, 1024)
+    let token = SecretString::new(raw_token.as_str(), 1024)
         .map_err(|_| StoreError::Corrupt("session_token_length"))?;
-    let mut token_str = parsed.access_token;
     // Validate while the local copy is alive; wipe it afterwards.
-    let access = AccessToken::parse(token.as_str()).map_err(|_| {
-        token_str.zeroize();
-        StoreError::Corrupt("session_token")
-    })?;
-    token_str.zeroize();
+    let access = AccessToken::parse(token.as_str())
+        .map_err(|_| StoreError::Corrupt("session_token"))?;
+    raw_token.zeroize();
     let claimed_epoch = parsed.epoch;
     let session = Session {
         user_id: parsed.user_id,

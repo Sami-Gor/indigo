@@ -1203,7 +1203,7 @@ mod tests {
             let tok = AccessToken::parse("syt_cp2_shape_test_token").unwrap();
             let real = shape.authorized(RequestAuth::Bearer(&tok)).unwrap();
             let line = real.authorization_header_line().unwrap();
-            assert_eq!(line, "Authorization: Bearer syt_cp2_shape_test_token");
+            assert_eq!(line.as_str(), "Authorization: Bearer syt_cp2_shape_test_token");
             assert!(!line.ends_with(' '));
             assert!(!format!("{shape:?}").to_lowercase().contains("authorization"));
             // Explicitly unauthenticated public request emits no header.

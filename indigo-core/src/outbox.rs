@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use matrix_sdk_store_encryption::{EncryptedValue, StoreCipher};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::idempotency::{
     classify_error_code, classify_http_status, new_txn_id, RetryClass,
 };
-use crate::secret::SecretString;
+use crate::secret::{EncryptableBuffer, SecretString};
 
 /// Approved hard record cap.
 pub const QUEUE_MAX_RECORDS: usize = 5_000;
@@ -244,10 +244,12 @@ fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, QueueError> {
 }
 
 fn encrypt_record(cipher: &StoreCipher, record: &QueuedRecord) -> Result<Vec<u8>, QueueError> {
-    let mut plain = serde_json::to_vec(record).map_err(|_| QueueError::Corrupt("record_serialize"))?;
-    let enc = cipher.encrypt_value_data(std::mem::take(&mut plain));
-    plain.zeroize();
-    let enc = enc.map_err(|_| QueueError::Corrupt("record_encrypt"))?;
+    let plain = Zeroizing::new(
+        serde_json::to_vec(record).map_err(|_| QueueError::Corrupt("record_serialize"))?,
+    );
+    let enc = cipher
+        .encrypt_value_data(EncryptableBuffer(plain))
+        .map_err(|_| QueueError::Corrupt("record_encrypt"))?;
     serde_json::to_vec(&enc).map_err(|_| QueueError::Corrupt("record_wrap"))
 }
 

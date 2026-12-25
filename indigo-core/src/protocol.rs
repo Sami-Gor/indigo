@@ -335,7 +335,7 @@ pub fn encode_message(
     request_id: u32,
     session: &mut SendSeq,
     body: &[u8],
-) -> Result<Vec<Vec<u8>>, ProtocolError> {
+) -> Result<Vec<Zeroizing<Vec<u8>>>, ProtocolError> {
     let cap = max_body_len(msg_type).ok_or(ProtocolError::UnknownMsgType(msg_type))?;
     if body.len() > cap {
         return Err(ProtocolError::TotalLenTooLarge { msg_type, len: body.len(), max: cap });
@@ -354,7 +354,7 @@ pub fn encode_message(
             total_len: 0,
             session_seq: session.stamp()?,
         };
-        let mut frame = Vec::with_capacity(4 + HEADER_LEN);
+        let mut frame = Zeroizing::new(Vec::with_capacity(4 + HEADER_LEN));
         frame.extend_from_slice(&(HEADER_LEN as u32).to_be_bytes());
         frame.extend_from_slice(&header.encode());
         frames.push(frame);
@@ -382,7 +382,7 @@ pub fn encode_message(
             total_len,
             session_seq: session.stamp()?,
         };
-        let mut frame = Vec::new();
+        let mut frame = Zeroizing::new(Vec::new());
         frame
             .try_reserve_exact(4 + payload_len)
             .map_err(|_| ProtocolError::AllocationRefused)?;
@@ -400,7 +400,8 @@ pub fn encode_message(
 
 /// Encode and write one message as consecutive frames. The caller must hold
 /// the single per-direction writer lock for the whole call so frames of two
-/// messages never interleave.
+/// messages never interleave. Frame buffers are `Zeroizing` and are wiped when
+/// this function returns, including on write/flush errors.
 pub fn write_message<W: Write>(
     w: &mut W,
     session: &mut SendSeq,
@@ -893,7 +894,7 @@ mod tests {
     }
 
     /// One-shot encoder for tests: a fresh session sequence per call.
-    fn enc(msg_type: u8, request_id: u32, body: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    fn enc(msg_type: u8, request_id: u32, body: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>, ProtocolError> {
         encode_message(msg_type, request_id, &mut SendSeq::new(), body)
     }
 
@@ -946,10 +947,10 @@ mod tests {
         body
     }
 
-    fn read_all(frames: &[Vec<u8>]) -> Vec<Message> {
+    fn read_all(frames: &[Zeroizing<Vec<u8>>]) -> Vec<Message> {
         let mut bytes = Vec::new();
         for f in frames {
-            bytes.extend_from_slice(f);
+            bytes.extend_from_slice(f.as_slice());
         }
         let mut cursor = Cursor::new(bytes);
         let mut reasm = Reassembler::new();
@@ -1063,7 +1064,7 @@ mod tests {
 
     #[test]
     fn rejects_header_violations_and_oversize_outer_frame() {
-        let base = enc(MSG_PING, 1, &[]).unwrap().remove(0);
+        let base = enc(MSG_PING, 1, &[]).unwrap().remove(0).to_vec();
         let parse = |bytes: Vec<u8>| -> Result<RawFrame, ProtocolError> {
             read_frame(&mut Cursor::new(bytes))
         };
@@ -1121,9 +1122,9 @@ mod tests {
         assert!(frames.len() >= 3);
         let body_total = u32::from_be_bytes(frames[0][16..20].try_into().unwrap());
 
-        let first = read_frame(&mut Cursor::new(frames[0].clone())).unwrap();
-        let second = read_frame(&mut Cursor::new(frames[1].clone())).unwrap();
-        let last = read_frame(&mut Cursor::new(frames[frames.len() - 1].clone())).unwrap();
+        let first = read_frame(&mut Cursor::new(frames[0].to_vec())).unwrap();
+        let second = read_frame(&mut Cursor::new(frames[1].to_vec())).unwrap();
+        let last = read_frame(&mut Cursor::new(frames[frames.len() - 1].to_vec())).unwrap();
 
         // seq mismatch on first frame
         let mut r = Reassembler::new();
@@ -1231,12 +1232,12 @@ mod tests {
         assert!(r.push_frame(bad).is_err());
         assert!(!r.is_reassembling());
         for f in frames.iter().skip(1) {
-            let rf = read_frame(&mut Cursor::new(f.clone())).unwrap();
+            let rf = read_frame(&mut Cursor::new(f.to_vec())).unwrap();
             let _ = r.push_frame(rf);
         }
         // The remaining frames no longer form a valid start (seq 1), so error, then a clean message works.
         assert!(!r.is_reassembling());
-        let ping = enc(MSG_PING, 5, &[]).unwrap().remove(0);
+        let ping = enc(MSG_PING, 5, &[]).unwrap().remove(0).to_vec();
         let mut rf = read_frame(&mut Cursor::new(ping)).unwrap();
         // The receiver already accepted session_seq 1, so stamp the fresh
         // message with the next session sequence it would see.
@@ -1436,7 +1437,7 @@ mod tests {
         // One frame, stamped with session_seq 1; feeding the same wire frame
         // twice: the first is accepted, the replay is rejected.
         let mut session = SendSeq::new();
-        let wire = encode_message(MSG_PING, 7, &mut session, &[]).unwrap().remove(0);
+        let wire = encode_message(MSG_PING, 7, &mut session, &[]).unwrap().remove(0).to_vec();
         let mut r = Reassembler::new();
         let first = read_frame(&mut Cursor::new(wire.clone())).unwrap();
         assert!(matches!(
@@ -1448,7 +1449,7 @@ mod tests {
         assert_eq!(r.push_frame(replay), Err(ProtocolError::Replay { last: 1, got: 1 }));
         // The rejected replay did not advance the receiver's counter: the next
         // legitimate frame (session_seq 2) is still accepted.
-        let next = encode_message(MSG_PING, 8, &mut session, &[]).unwrap().remove(0);
+        let next = encode_message(MSG_PING, 8, &mut session, &[]).unwrap().remove(0).to_vec();
         let rf = read_frame(&mut Cursor::new(next)).unwrap();
         assert_eq!(rf.header.session_seq, 2);
         assert!(matches!(
@@ -1463,7 +1464,7 @@ mod tests {
         let mut session = SendSeq::new();
         let mut frames = Vec::new();
         for id in 1..=5u32 {
-            frames.push(encode_message(MSG_PING, id, &mut session, &[]).unwrap().remove(0));
+            frames.push(encode_message(MSG_PING, id, &mut session, &[]).unwrap().remove(0).to_vec());
         }
         let mut r = Reassembler::new();
         let f5 = read_frame(&mut Cursor::new(frames[4].clone())).unwrap();
@@ -1487,5 +1488,38 @@ mod tests {
         assert_eq!(err, ProtocolError::SeqOverflow);
         // Must NOT wrap to 0 or 1.
         assert_eq!(s.raw(), u32::MAX);
+    }
+
+    #[test]
+    fn encoded_frames_are_zeroizing_and_write_errors_fail_closed() {
+        let body = sample_http_request_body(32);
+        let needle = b"Bearer headerless-probe";
+        let mut frames = enc(MSG_HTTP_REQUEST, 21, &body).unwrap();
+        assert!(frames
+            .iter()
+            .any(|f| f.as_slice().windows(needle.len()).any(|w| w == needle)));
+        for f in &mut frames {
+            f.zeroize();
+        }
+        assert!(frames.iter().all(|f| f.iter().all(|&b| b == 0)));
+
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("write refused"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("flush refused"))
+            }
+        }
+        let err = write_message(
+            &mut FailingWriter,
+            &mut SendSeq::new(),
+            MSG_HTTP_REQUEST,
+            21,
+            &body,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProtocolError::Io(_)));
     }
 }
