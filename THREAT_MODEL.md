@@ -1,6 +1,6 @@
 # THREAT_MODEL.md — Indigo native Matrix client on VioletOS
 
-Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isolation proof; Stage 2 complete through CP4 at `main` `a9e9a5f`, QEMU-only).
+Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isolation proof; Stage 2 complete through CP4 at `main` `8088c7fa736e2cffb98214be139acda637cef84f`, QEMU-only).
 
 - **Platform pin (Stage 1 combined):** VioletOS
   `Immortal-Protocols/VioletOS` commit
@@ -20,7 +20,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   buffers and bounded framing; `indigo-net` with `Cap::Net`, rustls TLS
   1.3, egress guard and bounded queues), connected over the
   capability-scoped IPC channel with mutual boot-image `ipc:` grants.
-  **Stage 2 is complete through CP4** (landed on `main` at `a9e9a5f`):
+  **Stage 2 is complete through CP4** (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`):
   encrypted `SqliteCryptoStore` + `StoreCipher` session record,
   password/token login and session restore through `indigo-net` against a
   local throwaway test homeserver, minimal classic `GET /v3/sync` parse and
@@ -175,7 +175,7 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 - **Login and session restore:** password/token login through `indigo-net`
   against the local throwaway test homeserver over TLS 1.3 (never
   `matrix.org`); encrypted session restore and wrong-passphrase fail-closed
-  in QEMU (CP3 `38aafa1`; test CA only via `VIOLET_SSL_CERTS` +
+  in QEMU (CP3 is a pre-rewrite commit, no longer available; test CA only via `VIOLET_SSL_CERTS` +
   `test-homeserver` feature).
 - **Sync and trust:** minimal classic `GET /v3/sync` parse (bounded, body
   wiped) with `next_batch` persisted in the encrypted crypto store,
@@ -183,8 +183,8 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
   `/keys/query` cross-signing status; spec-correct `m.sas.v1` SAS using
   vodozemac ephemeral X25519 + HKDF-SHA256; explicit-only confirmation,
   mismatch/timeout abort to Unverified; QEMU two-boot round-trip proves
-  trust + `next_batch` survive reboot (CP4 `27661f4`..`58bae55`, merged at
-  `a9e9a5f`).
+  trust + `next_batch` survive reboot (CP4 pre-rewrite commits, no longer available; merged on
+  `main` at `8088c7fa736e2cffb98214be139acda637cef84f`).
 - **Secrecy evidence:** CP4 saved guest-log scans (boot1 + boot2) and `/data`
   plaintext scans report 0 hits; CL-strict response parser test
   (`declared_content_length_truncated_by_early_eof_is_an_error`) is green.
@@ -285,7 +285,7 @@ the prerequisites were required.
   enforceable crypto-core/net-worker separation, egress guard blocking
   private/loopback/link-local and DNS rebinding/redirects, bounded channels,
   zeroized secrets, and validated seed provenance.
-- **Stage 2 gate — met on QEMU (complete through CP4, `main` `a9e9a5f`):**
+- **Stage 2 gate — met on QEMU (complete through CP4, `main` `8088c7fa736e2cffb98214be139acda637cef84f`):**
   login/session restore, encrypted SQLite/key store, explicit-only
   SAS/cross-signing trust and unverified warnings, redaction in logs,
   crash/rollback tests; suites indigo-core 69 / indigo-net 33.
@@ -318,7 +318,7 @@ and Moto G Play 2024 handset gates remain unverified.
 
 **Current verdict:** Stage 0 guest functionality, the Stage 1 QEMU-only
 isolation proof (combined VioletOS `23da419e`), and **Stage 2 complete
-through CP4** (landed on `main` at `a9e9a5f`) pass on QEMU. Entropy
+through CP4** (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) pass on QEMU. Entropy
 provenance is resolved on QEMU via the privileged `virtio-rng` producer and
 capability-scoped IPC resolves the app-level isolation primitive on QEMU;
 the residual Open Runtime TCB limit and the Fogona handset gate remain

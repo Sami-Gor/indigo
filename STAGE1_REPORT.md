@@ -4,14 +4,14 @@ Date: 2026-12-22
 
 > **Historical snapshot (Stage 1 closeout).** Statements below about Stage 2
 > describe the state at this date. Stage 2 was subsequently completed through
-> CP4 and landed on `main` at `a9e9a5f` (see `README.md` and
+> CP4 and landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f` (see `README.md` and
 > `STAGE2_DESIGN.md` §12); current suites are indigo-core 69 / indigo-net 33.
 
 ## Pins
 
 - Combined VioletOS: `23da419e3160384100f50df33b4c36ab7ba1661a` (`indigo-phase1-combined`, merge of `b9a728a` entropy-trusted-source and `f5e210f` ipc-capability-scoped from `d9f05704`)
 - Combined verification: `make test-unit` (350 passed, 0 failed), `tests/integration/run.sh entropy` (9 passed in both page profiles), `tests/integration/run.sh ipc` (7 passed in both page profiles), `make qemu-image && make test-system` (exit 0, including entropy and IPC layers)
-- Stage 1 changes are in this Indigo commit; Stage 2 had not started at this Stage 1 closeout (historical; later completed at `main` `a9e9a5f`)
+- Stage 1 changes are in this Indigo commit; Stage 2 had not started at this Stage 1 closeout (historical; later completed at `main` `8088c7fa736e2cffb98214be139acda637cef84f`)
 - Toolchain: `rustc 1.91.1 (ed61e7d7e 2025-11-07)`, AArch64 musl static-PIE, `#![forbid(unsafe_code)]` in both crates and binaries
 
 ## Binaries
@@ -68,4 +68,4 @@ indigo-core: done exit=0
 
 - Open Runtime remains the enforcement point and policy input provider; a compromised Open Runtime can skip or lie about policy. Supervisor-minted per-pair seL4 endpoints are not adopted.
 - Fogona/Moto G Play 2024 handset gate remains open (missing shared factory firmware cache; real cold-boot readiness/fail-closed checks unverified on hardware).
-- At this Stage 1 closeout, Stage 2 (auth, persistent E2EE keys, SQLite) had not started (historical; Stage 2 completed through CP4 at `main` `a9e9a5f`).
+- At this Stage 1 closeout, Stage 2 (auth, persistent E2EE keys, SQLite) had not started (historical; Stage 2 completed through CP4 at `main` `8088c7fa736e2cffb98214be139acda637cef84f`).

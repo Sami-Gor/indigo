@@ -107,7 +107,7 @@ dependency at all.
   and `indigo-net` (`Cap::Net`) over capability-scoped IPC; egress guard
   blocks loopback, private and link-local ranges plus DNS rebinding and
   redirects; bounded TLS 1.3 proxy of `/_matrix/client/versions`.
-- **Stage 2 — complete through CP4 (landed on `main` at `a9e9a5f`):**
+- **Stage 2 — complete through CP4 (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`):**
   - **CP0** — design, pinned toolchain and dependency set ([STAGE2_DESIGN.md](STAGE2_DESIGN.md)).
   - **CP1** — in-memory `OlmMachine` (identity, one-time keys, sign/verify,
     Olm/Megolm roundtrip) and full-duplex IPC (PING/PONG, multi-chunk
@@ -119,11 +119,11 @@ dependency at all.
     (`session-key.enc` + `session.enc`), single-instance guard, and a
     two-boot SIGKILL crash/reboot proof (5 real SIGKILLs mid-write, store
     integrity and identity/Megolm recovery, stale-boot guard reclaim).
-  - **CP3** (`38aafa1`) — password/token login and encrypted session restore
+  - **CP3** (pre-rewrite commit, no longer available) — password/token login and encrypted session restore
     through `indigo-net` against the local throwaway test homeserver; live
     sync request over capability-scoped IPC; wrong passphrase fails closed
     (`E_STORE_UNLOCK`).
-  - **CP4** (`27661f4`..`58bae55`, merged at `a9e9a5f`) — minimal classic
+  - **CP4** (pre-rewrite commits, no longer available; merged on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) — minimal classic
     `GET /v3/sync` parse + `next_batch` persistence in the encrypted crypto
     store, `/keys/query` cross-signing status, spec-correct `m.sas.v1` SAS
     (ephemeral X25519 + HKDF-SHA256 via vodozemac), explicit-only

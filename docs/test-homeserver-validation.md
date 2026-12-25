@@ -1,16 +1,16 @@
 # Local test homeserver: validation against real Synapse
 
 Validated on 2026-12-22 against a real Synapse using the scripts in this
-worktree (`homeserver-validation` branch, base `c85ad07`). All generated
+worktree (`homeserver-validation` branch, base was a pre-rewrite commit, no longer available). All generated
 state lived under the ignored `build/tmp/test-homeserver/` directory and was
 not committed; credentials/tokens/passwords/passphrases are never printed.
 
-> **Post-CP4 status (updated for `main` `a9e9a5f`):** this document records
-> the original host/probe validation at `homeserver-validation` (`89e688a`,
-> on remote). Stage 2 CP3/CP4 subsequently built and ran the production
+> **Post-CP4 status (updated for `main` `8088c7fa736e2cffb98214be139acda637cef84f`):** this document records
+> the original host/probe validation at `homeserver-validation` (pre-rewrite commit, no longer available).
+> Stage 2 CP3/CP4 subsequently built and ran the production
 > `indigo-core`/`indigo-net` binaries with the `test-homeserver` feature
-> against this real Synapse in QEMU AArch64: CP3 (`38aafa1`) exercised
-> password login + encrypted session restore; CP4 (merged at `a9e9a5f`)
+> against this real Synapse in QEMU AArch64: CP3 (pre-rewrite commit, no longer available) exercised
+> password login + encrypted session restore; CP4 (merged on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`)
 > exercised classic `GET /v3/sync` initial + incremental, `/keys/query`, and
 > in-guest explicit-only SAS scenarios (two in-guest `SasSession` instances
 > using the authenticated device identity). The optional CP4 post-merge host

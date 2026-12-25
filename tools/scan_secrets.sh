@@ -12,9 +12,21 @@ case "$mode" in
       --redact --verbose --exit-code=1
     ;;
   tree)
-    docker run --rm -v "$PWD:/repo" "$image" detect \
-      --source=/repo \
+    # Scan only git-tracked files: snapshot their current working-tree
+    # contents into a temporary directory so ignored paths (target/, build/,
+    # logs) are never scanned. The snapshot is cleaned up on exit.
+    mkdir -p "$PWD/build/tmp"
+    tmp="$(mktemp -d "$PWD/build/tmp/scan-secrets-tree.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    while IFS= read -r -d '' f; do
+      [ -f "$f" ] || continue
+      mkdir -p "$tmp/$(dirname "$f")"
+      cp -p "$f" "$tmp/$f"
+    done < <(git ls-files -z)
+    docker run --rm -v "$tmp:/repo" -w /repo "$image" detect \
+      --source=. \
       --config=/repo/.gitleaks.toml \
+      --gitleaks-ignore-path=/repo/.gitleaksignore \
       --no-git --redact --verbose --exit-code=1
     ;;
   *)
