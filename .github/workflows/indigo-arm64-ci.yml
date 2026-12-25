@@ -124,6 +124,7 @@ jobs:
           cargo clippy --locked -p indigo-core --all-targets -- -D warnings
           cargo clippy --locked -p indigo-net  --all-targets -- -D warnings
           cargo clippy --locked -p indigo-ui   --all-targets -- -D warnings
+          cargo clippy --locked -p xtask       --all-targets -- -D warnings
 
   violetos-test-unit:
     name: VioletOS make test-unit (ARM64 Linux)
