@@ -47,7 +47,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
 | Olm/Megolm identity and session keys, cross-signing keys | Long-term E2EE compromise decrypts history and impersonates the user | Implemented in `indigo-core` (`OlmMachine`, zero `Cap::Net`), encrypted at rest in `SqliteCryptoStore`; QEMU CP1–CP4 |
 | Decrypted message plaintext, room state, verification state | Confidentiality/integrity of conversations | Handled only inside `indigo-core`; explicit-only SAS/trust state machine; no UI implementation yet; QEMU CP4 |
 | Local SQLite database and key store | Contains keys, tokens, room data; at-rest theft or tampering | Encrypted `SqliteCryptoStore` + `StoreCipher` session record at `/data/indigo-core` (DELETE journal); wrong passphrase/tamper/missing state fail closed; SIGKILL crash proof CP2; QEMU CP3/CP4 |
-| Access tokens / session credentials | Account takeover | Canonical token in `indigo-core` (encrypted session record); transiently in `indigo-net` as TLS terminator in zeroizing memory, never persisted or logged; QEMU CP3/CP4 |
+| Access tokens / session credentials | Account takeover | Canonical token in `indigo-core` (encrypted session record); transiently in `indigo-net` as TLS terminator in zeroizing buffers wiped on drop/error/stop (heap-hygiene hardening; swap/dumps/allocator copies not covered), never persisted or logged; QEMU CP3/CP4 |
 | Egress / SSRF boundary | Prevent reaching `127.0.0.0/8`, RFC1918, link-local/metadata (`169.254.169.254`), loopback services, DNS rebinding and redirects | Stage 1 QEMU proof: egress guard blocks loopback/private/link-local/CGNAT/multicast/reserved and validates all DNS answers before connect; redirects refused |
 | UI integrity and sanitized rendering | Hostile room payloads (HTML/Markdown, bidi overrides, oversized JSON, images) must not execute code or mislead | Not implemented |
 
@@ -113,8 +113,15 @@ Other planned controls:
 
 - Bounded channels/queues between boundaries to prevent memory-exhaustion
   DoS; explicit byte/entry caps on events/media/retry buffers.
-- `zeroize` secrets in memory; redaction of tokens/keys/plaintext from all
-  logs; never log message bodies.
+- `zeroize` secrets in memory where the code owns copies: zeroizing buffers
+  and explicit wipes cover tokens, passwords, plaintext, request/response
+  serialization buffers and IPC frames on normal, error, parser-reset and stop
+  paths; redaction of tokens/keys/plaintext from all logs; never log message
+  bodies. This is heap-hygiene hardening, not an absolute guarantee: it does
+  not cover swap, core dumps, allocator copies, kernel/IPC transport copies,
+  the peer process, or intermediate allocations/serde temporaries during
+  buffer growth or parsing. Verification is QEMU AArch64 only; handset gates
+  remain open.
 - TLS 1.3-only via `rustls` with `ring` (no OpenSSL C ABI), bundled/pinned
   roots (`webpki-roots`), certificate and hostname validation, bounded
   DNS/connect/handshake/HTTP deadlines.
@@ -158,9 +165,13 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 
 - **Store encryption and crash recovery:** `SqliteCryptoStore` +
   `StoreCipher` session record at `/data/indigo-core`; wrong passphrase,
-  tampered and missing state fail closed with `E_STORE_UNLOCK` /
-  `E_STORE_CORRUPT` / `E_STORE_MISSING`; DELETE journal because WAL `-shm`
-  fails on VioletOS `/data`; CP2 two-boot SIGKILL crash/reboot proof.
+  tampered, missing and rolled-back state fail closed with `E_STORE_UNLOCK` /
+  `E_STORE_CORRUPT` / `E_STORE_MISSING`; a fresh root initializes
+  `session-epoch` to `0` explicitly and a missing epoch with existing
+  session/key material fails closed with
+  `E_STORE_CORRUPT("session_epoch_missing")`; DELETE journal because WAL
+  `-shm` fails on VioletOS `/data`; CP2 two-boot SIGKILL crash/reboot proof.
+  Whole-volume rollback of `/data` remains outside this in-app check.
 - **Login and session restore:** password/token login through `indigo-net`
   against the local throwaway test homeserver over TLS 1.3 (never
   `matrix.org`); encrypted session restore and wrong-passphrase fail-closed

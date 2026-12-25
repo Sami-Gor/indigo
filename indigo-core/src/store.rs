@@ -15,6 +15,10 @@
 //!   the epoch of the last accepted session: a session whose epoch is not
 //!   strictly greater than the stored one is a rollback and is rejected, and
 //!   the new epoch is fsynced before the session is returned (acknowledged).
+//!   A fresh root (no session or key material) initializes `session-epoch` to
+//!   `0` explicitly; if session or key material exists but the epoch file is
+//!   missing, loading fails closed with `E_STORE_CORRUPT`
+//!   (`session_epoch_missing`) instead of falling back to `0`.
 //! - Fail closed with stable non-secret codes: wrong passphrase/tampered
 //!   cipher/session -> `E_STORE_UNLOCK`; missing/tampered/incomplete files ->
 //!   `E_STORE_MISSING`/`E_STORE_UNLOCK`/`E_STORE_CORRUPT`; never a plaintext
@@ -369,12 +373,36 @@ pub fn session_epoch_path(root: &Path) -> PathBuf {
     root.join(SESSION_EPOCH_FILE_NAME)
 }
 
-/// Load the persisted highest accepted session epoch (0 when no session has
-/// been accepted yet, i.e. the file is absent).
+/// Whether any session record or session key material exists under `root`.
+/// Stat errors other than NotFound fail closed.
+fn session_material_present(root: &Path) -> Result<bool, StoreError> {
+    for path in [session_path(root), session_key_path(root)] {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(_) => return Err(StoreError::Io("session_state_stat")),
+        }
+    }
+    Ok(false)
+}
+
+/// Load the persisted highest accepted session epoch.
+///
+/// On a fresh install (neither `session.enc` nor `session-key.enc` exists) the
+/// epoch file is initialized explicitly to `0` with the atomic write helper.
+/// If session or key material exists but `session-epoch` is missing, fail
+/// closed with `E_STORE_CORRUPT` (`session_epoch_missing`) — never fall back
+/// to `0`.
 pub fn load_session_epoch(root: &Path) -> Result<u64, StoreError> {
     let bytes = match read_bounded(&session_epoch_path(root), MAX_SESSION_EPOCH_BYTES) {
         Ok(b) => b,
-        Err(StoreError::Missing(_)) => return Ok(0),
+        Err(StoreError::Missing(_)) => {
+            if session_material_present(root)? {
+                return Err(StoreError::Corrupt("session_epoch_missing"));
+            }
+            atomic_write(root, SESSION_EPOCH_FILE_NAME, b"0")?;
+            return Ok(0);
+        }
         Err(e) => return Err(e),
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::Corrupt("session_epoch_utf8"))?;
@@ -382,10 +410,10 @@ pub fn load_session_epoch(root: &Path) -> Result<u64, StoreError> {
 }
 
 /// Anti-rollback guard: `claimed` must be strictly greater than the persisted
-/// epoch, otherwise the session is a rollback and is rejected with
-/// `E_STORE_CORRUPT` (`session_rollback`). On success the claimed epoch is
-/// written atomically and fsynced before this returns — i.e. before the
-/// session is acknowledged.
+/// epoch; a lower or equal value is a rollback and is rejected with
+/// `E_STORE_CORRUPT` (`session_rollback`). The stored epoch is never
+/// decreased. On success the claimed epoch is written atomically and fsynced
+/// before this returns — i.e. before the session is acknowledged.
 pub fn accept_session_epoch(root: &Path, claimed: u64) -> Result<(), StoreError> {
     let stored = load_session_epoch(root)?;
     if claimed <= stored {
@@ -449,13 +477,17 @@ pub fn create_session(
             StoreError::Busy("session_exists")
         });
     }
+    // Establish/read the epoch baseline before writing any session or key
+    // material: a fresh root initializes `session-epoch` to `0` explicitly;
+    // existing session/key material without it fails closed.
+    let epoch = next_session_epoch(root)?;
+
     let cipher = StoreCipher::new().map_err(|_| StoreError::Crypto("cipher_new"))?;
     let mut export = cipher.export(passphrase.as_str()).map_err(|_| StoreError::Crypto("cipher_export"))?;
     let res_key = atomic_write(root, SESSION_KEY_FILE_NAME, &export);
     export.zeroize();
     res_key?;
 
-    let epoch = next_session_epoch(root)?;
     write_session_record(root, &cipher, session, epoch)
 }
 
@@ -876,6 +908,83 @@ mod tests {
         assert_eq!(digests[1].rel, "sub/b.txt");
         let (files, bytes, hits) = scan_files_for_needles(&root, &[b"needle-here", b"absent"]).unwrap();
         assert_eq!((files, bytes, hits), (2, 16, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_install_initializes_session_epoch_to_zero_explicitly() {
+        let root = temp_root("epoch-fresh");
+        assert!(!session_epoch_path(&root).exists());
+        assert_eq!(load_session_epoch(&root).unwrap(), 0);
+        assert_eq!(fs::read(session_epoch_path(&root)).unwrap(), b"0");
+        // Subsequent reads keep the explicit baseline and never decrement it.
+        assert_eq!(load_session_epoch(&root).unwrap(), 0);
+        assert_eq!(next_session_epoch(&root).unwrap(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_epoch_with_existing_session_or_key_material_fails_closed() {
+        let root = temp_root("epoch-missing-session");
+        let pass = test_passphrase();
+        let tok = token();
+        let session = Session::new(
+            CP2_USER_ID,
+            CP2_DEVICE_ID,
+            "indigo-hs.invalid",
+            &tok,
+            "c".repeat(64),
+        )
+        .unwrap();
+        create_session(&root, &pass, &session).unwrap();
+        assert_eq!(fs::read(session_epoch_path(&root)).unwrap(), b"0");
+        fs::remove_file(session_epoch_path(&root)).unwrap();
+        let errors = [
+            load_session(&root, &pass).unwrap_err(),
+            load_session_epoch(&root).unwrap_err(),
+            accept_session_epoch(&root, 9).unwrap_err(),
+            next_session_epoch(&root).unwrap_err(),
+        ];
+        for err in errors {
+            assert_eq!(err.code(), "E_STORE_CORRUPT");
+            assert_eq!(err.reason(), "session_epoch_missing");
+        }
+
+        // Either session record or key material alone means existing state.
+        let key_only = temp_root("epoch-missing-key-only");
+        fs::write(session_key_path(&key_only), b"key-material").unwrap();
+        let err = load_session_epoch(&key_only).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "session_epoch_missing");
+
+        let sess_only = temp_root("epoch-missing-sess-only");
+        fs::write(session_path(&sess_only), b"session-material").unwrap();
+        let err = load_session_epoch(&sess_only).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "session_epoch_missing");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&key_only);
+        let _ = fs::remove_dir_all(&sess_only);
+    }
+
+    #[test]
+    fn session_epoch_increment_and_lower_or_equal_rejection() {
+        let root = temp_root("epoch-increment");
+        assert_eq!(load_session_epoch(&root).unwrap(), 0);
+        assert_eq!(next_session_epoch(&root).unwrap(), 1);
+        accept_session_epoch(&root, 1).unwrap();
+        assert_eq!(load_session_epoch(&root).unwrap(), 1);
+        assert_eq!(next_session_epoch(&root).unwrap(), 2);
+        accept_session_epoch(&root, 2).unwrap();
+        assert_eq!(load_session_epoch(&root).unwrap(), 2);
+        for claimed in [2u64, 1, 0] {
+            let err = accept_session_epoch(&root, claimed).unwrap_err();
+            assert_eq!(err.code(), "E_STORE_CORRUPT");
+            assert_eq!(err.reason(), "session_rollback");
+        }
+        assert_eq!(load_session_epoch(&root).unwrap(), 2, "epoch must never decrease");
+        assert!(!root.join(format!("{SESSION_EPOCH_FILE_NAME}.tmp")).exists());
         let _ = fs::remove_dir_all(&root);
     }
 
