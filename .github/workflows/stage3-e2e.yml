@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Check out Indigo
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -149,7 +149,7 @@ jobs:
 
       - name: Upload Stage 3 E2E evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: stage3-e2e-evidence
           path: |
