@@ -89,6 +89,56 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   replay/ordering control, not authentication. Peer identity and channel
   integrity are enforced by VioletOS's capability-scoped IPC channel.
 
+### Live UI IPC (`indigo-ui` ↔ `indigo-core`)
+
+- `indigo-ui` connects to `/dev/violet/ipc/connect/indigo-core`; `indigo-core`
+  owns `/dev/violet/ipc/listen/indigo-core`. Mutual boot-image grants are
+  `indigo-ui: ipc: connect indigo-core` and `indigo-core: ipc: accept
+  indigo-ui`. `indigo-ui` requests **no capabilities** (`caps:` empty), has no
+  `Cap::Net`, no `/data` access and no key or token access; its only
+  dependencies are `indigo-view-model`, `libc` (display/input ABI) and the
+  existing workspace-pinned `zeroize` crate for `Zeroizing` command buffers.
+  `indigo-core` keeps **no `Cap::Net`** and its default build still has no
+  dependency on `indigo-ui`.
+- **No protocol v3 change:** `indigo-core/src/protocol.rs` and
+  `indigo-net/src/protocol.rs` remain byte-identical and unchanged. The UI
+  channel carries messages in the existing bounded `MSG_SYNC_BATCH` message
+  with a 10-byte UI envelope (`seq u64 BE || kind u16 BE`) plus a bounded JSON
+  payload; UI←core uses kind `ViewModel` (ViewModel JSON) and kind
+  `CommandAck` (empty payload, correlated by `request_id`); UI→core uses kind
+  `Command` (`UiCommand` JSON for `SendMessage`, `VerifyDevice`, `Redact`).
+  Command rejection uses the existing two-byte `MSG_ERROR` with `E_PROTOCOL`,
+  `E_FRAME_TOO_LARGE` or `E_QUEUE_FULL`.
+- **Bounds and fail-closed rules:** ViewModel ≤ 65,536 bytes (and ≤ 64
+  transcript lines, 32,768 bytes per line, 16,384 bytes draft, 512 bytes
+  banner), command payload ≤ 16,384 bytes (`SendMessage` text ≤ 8,192 bytes;
+  identifiers ≤ 255 bytes; redaction reason ≤ 512 bytes). Core publisher
+  queue is 4 snapshots, core command queue is 8, UI outbound queue is 16;
+  overflow returns typed backpressure / `E_QUEUE_FULL` without evicting or
+  growing unbounded. Malformed, oversized, replayed, wrong-direction,
+  uncorrelated or unknown messages fail closed (client/server marked closed,
+  no state change, no command queued) and no panics occur on hostile input.
+  Before serving frames, `indigo-core` validates the runtime-injected peer
+  identity line `violet-ipc 1 indigo-ui` and rejects any other peer.
+- **Sanitized output and ownership:** `indigo-core` only publishes snapshots
+  built through the single read-only `indigo_core::view::view_model` accessor
+  (identity presence booleans, outbound queue count, sync backoff state as
+  static system lines); it never places keys, tokens, user/device/room IDs or
+  message bodies into a ViewModel. Core owns status/transcript/banner update
+  semantics; `indigo-ui` preserves its local draft/cursor when applying
+  updates and emits typed commands only. Serialized command payloads,
+  envelopes and protocol frames are held in `Zeroizing` buffers; queued
+  command strings are wiped on drop/error; no secret, token, key, identifier
+  or message body is logged. Plaintext draft/transcript `String`s already in
+  the UI state are not a new buffer type and follow the same heap-hygiene
+  limits below.
+- **Verification status:** the live UI IPC modules (`indigo-core/src/ui_ipc.rs`,
+  `indigo-ui/src/ipc.rs`) and their bounds/fail-closed/backpressure/redaction/
+  capability tests are host-tested only so far. The separate-process
+  `indigo-ui` + `indigo-core` QEMU journey and all handset/hardware checks
+  remain unverified; QEMU Stage 3 emulator evidence still uses the combined
+  app and fixture UI hooks. Emulator-only and handset gates remain open.
+
 ### Session rollback protection
 
 - The encrypted `session.enc` record carries an `epoch` field, paired with the
@@ -134,6 +184,12 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 - On parser reset and error paths, `Reassembler::reset` wipes the partially
   buffered plaintext in place before releasing the buffer, so rejected or
   aborted frames do not leave plaintext in the reassembler's heap buffer.
+- The live UI IPC path follows the same rule: UI command serialization and
+  envelope buffers use `Zeroizing`, outgoing frames are wiped by
+  `protocol::write_message`, incoming `Message.body` is zeroized on drop, and
+  queued command strings are wiped on drop or rejection in both the core
+  handler and UI client. Error messages carry only static codes/reasons and
+  never echo command text, identifiers or bodies.
 - Related: the session access token is held in `SecretString`, the decrypted
   session plaintext is zeroized after parsing, and SAS bytes are kept in
   `Zeroizing`.

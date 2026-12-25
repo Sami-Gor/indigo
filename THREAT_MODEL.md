@@ -27,12 +27,19 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   `next_batch` persistence, `/keys/query` cross-signing status,
   spec-correct `m.sas.v1` SAS (vodozemac ephemeral X25519 + HKDF-SHA256,
   explicit-only confirmation; mismatch/timeout -> Unverified), and a QEMU
-  two-boot round-trip proving trust and `next_batch` survive reboot. There
-  is still **no UI implementation** (and no Stage 3 offline queue yet).
-  Suites: indigo-core 69, indigo-net 33; CP4 guest-log and `/data` plaintext
-  scans report 0 hits. The optional post-merge host smoke was skipped after
-  the throwaway test homeserver was purged (host live verification passed
-  during CP4 implementation).
+  two-boot round-trip proving trust and `next_batch` survive reboot. A
+  minimal `indigo-ui` framebuffer view exists (Gate 3C emulator evidence uses
+  deterministic fixtures) and the Stage 3 host-side modules (backoff,
+  encrypted outbound queue, idempotency/privacy) plus the live protocol v3 UI
+  IPC path (core `ViewModel` publisher + typed command handler; UI client,
+  state update and command emitter with bounded caps/queues and fail-closed
+  validation) are implemented and host-tested. Suites: indigo-core 115,
+  indigo-net 40, indigo-ui 32, indigo-view-model 5, xtask 12; CP4 guest-log
+  and `/data` plaintext scans report 0 hits. The live UI IPC path is **not yet
+  verified in a separate-process QEMU journey or on hardware**; all handset
+  gates remain OPEN. The optional post-merge host smoke was skipped after the
+  throwaway test homeserver was purged (host live verification passed during
+  CP4 implementation).
 - **Handset gate — still OPEN:** the Fogona (Moto G Play 2024) real
   firmware image build remains blocked by the missing shared factory
   firmware cache, and the Fogona boot-seed handoff readiness across two
@@ -45,11 +52,11 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
 | Asset | Why it matters | Current status (Stage 2 CP4) |
 | --- | --- | --- |
 | Olm/Megolm identity and session keys, cross-signing keys | Long-term E2EE compromise decrypts history and impersonates the user | Implemented in `indigo-core` (`OlmMachine`, zero `Cap::Net`), encrypted at rest in `SqliteCryptoStore`; QEMU CP1–CP4 |
-| Decrypted message plaintext, room state, verification state | Confidentiality/integrity of conversations | Handled only inside `indigo-core`; explicit-only SAS/trust state machine; no UI implementation yet; QEMU CP4 |
+| Decrypted message plaintext, room state, verification state | Confidentiality/integrity of conversations | Handled only inside `indigo-core`; explicit-only SAS/trust state machine; live UI receives only bounded sanitized `ViewModel` snapshots (static system lines/counts, no keys/tokens/IDs/bodies) over the protocol v3 UI IPC channel; host-tested, separate-app QEMU/hardware unverified; QEMU CP4 |
 | Local SQLite database and key store | Contains keys, tokens, room data; at-rest theft or tampering | Encrypted `SqliteCryptoStore` + `StoreCipher` session record at `/data/indigo-core` (DELETE journal); wrong passphrase/tamper/missing state fail closed; SIGKILL crash proof CP2; QEMU CP3/CP4 |
 | Access tokens / session credentials | Account takeover | Canonical token in `indigo-core` (encrypted session record); transiently in `indigo-net` as TLS terminator in zeroizing buffers wiped on drop/error/stop (heap-hygiene hardening; swap/dumps/allocator copies not covered), never persisted or logged; QEMU CP3/CP4 |
 | Egress / SSRF boundary | Prevent reaching `127.0.0.0/8`, RFC1918, link-local/metadata (`169.254.169.254`), loopback services, DNS rebinding and redirects | Stage 1 QEMU proof: egress guard blocks loopback/private/link-local/CGNAT/multicast/reserved and validates all DNS answers before connect; redirects refused |
-| UI integrity and sanitized rendering | Hostile room payloads (HTML/Markdown, bidi overrides, oversized JSON, images) must not execute code or mislead | Not implemented |
+| UI integrity and sanitized rendering | Hostile room payloads (HTML/Markdown, bidi overrides, oversized JSON, images) must not execute code or mislead | Live UI IPC path implemented: core publishes only sanitized bounded `ViewModel` snapshots and accepts typed `SendMessage`/`VerifyDevice`/`Redact` commands; `indigo-ui` manifest has `caps:` empty, `ipc: connect indigo-core`, no net/data/key access; malformed/oversized/replayed/unknown messages fail closed; host unit/integration tests only (separate-app QEMU and hardware unverified) |
 
 ## 2. Adversaries and scope
 
@@ -90,7 +97,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
 - **Automatic updates of the operating system** beyond relying on
   VioletOS's verified-boot/package mechanisms.
 
-## 3. Trust-boundary architecture (implemented at Stage 1/2; UI planned)
+## 3. Trust-boundary architecture (implemented; live UI IPC host-tested; emulator/handset pending)
 
 Indigo splits three natures:
 
@@ -104,10 +111,20 @@ Indigo splits three natures:
    never see decrypted message plaintext or long-term keys. It enforces an
    egress guard (public IPs only by default; block private/loopback/link-local,
    re-check after DNS and on every redirect).
-3. **`indigo-ui` (ui-shell)** — planned receiver of sanitized already-decrypted
-   view models only, emitting typed commands (`SendMessage`, `VerifyDevice`,
-   `Redact`), and performing no network or key operations; **not implemented
-   in Stage 2**.
+3. **`indigo-ui` (ui-shell)** — minimal framebuffer receiver of sanitized
+   already-decrypted view models only, emitting typed commands (`SendMessage`,
+   `VerifyDevice`, `Redact`), and performing no network, `/data` or key/token
+   operations. It connects over a second VioletOS capability-scoped IPC
+   channel (`indigo-ui: ipc: connect indigo-core` ↔ `indigo-core: ipc: accept
+   indigo-ui`; `indigo-ui` `caps:` empty) using the unchanged protocol v3
+   framing with a bounded 10-byte UI envelope inside the existing
+   `MSG_SYNC_BATCH` message: `ViewModel` updates UI←core, typed `Command`
+   messages UI→core, and correlated `CommandAck`/`MSG_ERROR` replies. Core
+   publisher queue 4, core command queue 8, UI outbound queue 16; ViewModel
+   ≤ 64 KiB, command ≤ 16 KiB; malformed, oversized, replayed, unknown or
+   wrong-direction messages fail closed. The path is **implemented and
+   host-tested only**; the separate-process emulator journey and hardware
+   validation remain open.
 
 Other planned controls:
 
@@ -125,6 +142,16 @@ Other planned controls:
 - TLS 1.3-only via `rustls` with `ring` (no OpenSSL C ABI), bundled/pinned
   roots (`webpki-roots`), certificate and hostname validation, bounded
   DNS/connect/handshake/HTTP deadlines.
+- Live UI IPC controls (host-tested): `indigo-core/src/ui_ipc.rs` validates
+  the runtime-injected `violet-ipc 1 indigo-ui` peer identity line before
+  serving frames, publishes only snapshots from the read-only
+  `crate::view::view_model` accessor, bounds/validates every ViewModel and
+  command, wipes queued command strings and `Zeroizing` payload/envelope/frame
+  buffers, and never logs message bodies, identifiers or secrets. No protocol
+  v3 wire-format or validation change (`indigo-core/src/protocol.rs` and
+  `indigo-net/src/protocol.rs` remain byte-identical). `indigo-ui` keeps no
+  network capability, no `/data` access and no key/token path (manifest and
+  dependency/source capability test).
 - No automatic URL previews, remote avatar fetches, or read receipts by
   default (later stages).
 - Reproducible release build: pinned `rust-toolchain.toml`, committed
@@ -151,7 +178,7 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 
 | Control | Evidence |
 | --- | --- |
-| Split into two boot-image apps with mutual `ipc:` grants (`indigo-core`: `ipc: connect indigo-net`, no `caps: net`; `indigo-net`: `caps: net`, `ipc: accept indigo-core`) | `stage1-apps/*/manifest.txt`; image `/apps/.manifests` |
+| Split into boot-image apps with mutual `ipc:` grants (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`, no `caps: net`; `indigo-net`: `caps: net`, `ipc: accept indigo-core`; `indigo-ui`: `ipc: connect indigo-core`, `caps:` empty) | `stage1-apps/*/manifest.txt`, `stage3-apps/indigo-ui/manifest.txt`; image `/apps/.manifests` |
 | `indigo-core` cannot open network sockets: AF_INET TCP and UDP both fail with `EACCES` (errno 13); `indigo-net` is the only app holding `Cap::Net` | QEMU guest log: `indigo-core: network_denied=true tcp_errno=13 udp_errno=13 expected=EACCES`; `[open] policy: indigo-core (pid 116) may not use net` |
 | `indigo-core` <-> `indigo-net` channel over `/dev/violet/ipc/listen/indigo-net` and `/dev/violet/ipc/connect/indigo-net`; runtime injects peer identity | `indigo-net: peer=indigo-core identity=ok`; `indigo-core: ipc_connected=true ... peer=indigo-net cap_net=false` |
 | Bounded request/response framing (max request 1 KiB, max response body 64 KiB), reject oversize before allocation | `indigo-core/src/framing.rs`, `indigo-net/src/framing.rs`; guest `framing_bounds max_request=1024 max_response_body=65536`; host unit tests |
@@ -191,6 +218,24 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 - **Public network:** the QEMU CP3/CP4 runs dial only the local test
   homeserver via the relay mapping; guest-log scan reports 0 `matrix.org`
   hits.
+
+## 4c. Stage 3 host-side modules and live UI IPC (host tests; emulator/handset pending)
+
+- **Stage 3 host modules:** jittered sync backoff, encrypted capped outbound
+  queue, stable `txn_id` retry classification and privacy defaults in
+  `indigo-core`; host tests only (device execution unverified).
+- **Live UI IPC:** core-side `ViewModel` publisher and typed command handler
+  (`indigo-core/src/ui_ipc.rs`), shared typed commands/bounded envelope and
+  ViewModel bounds (`indigo-view-model`), and UI-side client/state update/
+  command emitter (`indigo-ui/src/ipc.rs`). Host tests cover round-trip
+  ViewModel/command encode/decode over protocol v3, malformed/oversized/
+  unknown/replayed rejection (fail closed), bounded-queue backpressure, the
+  `indigo-ui` no-net/no-`/data`/no-key capability boundary, and proof that a
+  core ViewModel contains no identities, keys, tokens or message bodies.
+- **Caveat:** the `indigo-ui` framebuffer app's Gate 3C emulator evidence
+  still runs deterministic fixture view models; a separate `indigo-ui` +
+  `indigo-core` QEMU image/journey and all handset/hardware validation have
+  not been run. Emulator-only and handset gates remain OPEN.
 
 ## 5. Stage 0 security findings and blockers (historical)
 
@@ -289,10 +334,12 @@ the prerequisites were required.
   login/session restore, encrypted SQLite/key store, explicit-only
   SAS/cross-signing trust and unverified warnings, redaction in logs,
   crash/rollback tests; suites indigo-core 69 / indigo-net 33.
-- **Stage 3 gate — not started:** radio-flap recovery, bounded retry/media
-  queues, encrypted outbound offline queue, idempotent `txn_id` retry,
-  conservative default privacy settings. Open from a real Stage 3 spec
-  document.
+- **Stage 3 gate — partially implemented (host-side; not closed):** jittered
+  backoff, encrypted capped outbound offline queue, idempotent `txn_id` retry
+  classification, conservative privacy defaults, and the host-tested live UI
+  IPC publisher/command handler/client path. Radio-flap/device runs, a
+  separate-app emulator UI journey, media-cache caps on device, and handset
+  verification remain open; no hardware validation is claimed.
 - **Stage 4 gate — not started:** sanitized Markdown/HTML,
   bidi/oversize/image bombs, Store end-to-end verification, reproducible
   release + SHA-256, `cargo audit`/clippy/integration tests, handset
@@ -322,5 +369,6 @@ through CP4** (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) p
 provenance is resolved on QEMU via the privileged `virtio-rng` producer and
 capability-scoped IPC resolves the app-level isolation primitive on QEMU;
 the residual Open Runtime TCB limit and the Fogona handset gate remain
-open. No Stage 3 offline queue or UI implementation exists yet; the next
-milestone is Stage 3 from a real spec document.
+open. Stage 3 host-side modules and the live protocol v3 UI IPC path are
+implemented and host-tested; the separate-process emulator journey and all
+handset/hardware gates remain open. No hardware validation is claimed.
