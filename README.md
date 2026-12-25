@@ -11,7 +11,8 @@
 ![Rust 1.98.1](https://img.shields.io/badge/rust-1.98.1-blue)
 ![Matrix](https://img.shields.io/badge/Matrix-0dbd8b?logo=matrix&logoColor=white)
 ![aarch64-unknown-linux-musl](https://img.shields.io/badge/target-aarch64--unknown--linux--musl-informational)
-![Stage 2 complete](https://img.shields.io/badge/stage-2%20complete-brightgreen)
+![Stage 2: complete (QEMU)](https://img.shields.io/badge/stage-2%20complete%20%28QEMU%29-brightgreen)
+![Stage 3: emulator-verified; handset open](https://img.shields.io/badge/stage-3%20emulator--verified%3B%20handset%20open-yellow)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20Indigo-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab)
 
@@ -169,6 +170,11 @@ closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
   `cargo audit --file Cargo.lock` reports 0 vulnerabilities, 0 warnings.
 
 ## Building
+
+> Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
+> `cargo test --locked`
+> Runs the host test suites (indigo-core 97, indigo-net 37, indigo-ui 10).
+> Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`
 target, and a VioletOS checkout at the pinned commit (set `VIOLETOS_DIR`). The
