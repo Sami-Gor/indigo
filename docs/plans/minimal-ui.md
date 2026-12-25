@@ -88,9 +88,9 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   sync backoff attempt count/degraded flag, rendered as static system lines.
   It never exposes keys, cipher state, the access token, user/device
   identifiers, room IDs or message plaintext. This is the only additive
-  view-model surface in `indigo-core` (its manifest keeps no caps and no
-  `Cap::Net`; it now carries `ipc: connect indigo-net` and `ipc: accept
-  indigo-ui`).
+  view-model surface in `indigo-core` (its stage manifest keeps no caps, no
+  `Cap::Net` and only `ipc: connect indigo-net`; the staged live UI manifest
+  under `stage3-live-apps/` adds `ipc: accept indigo-ui`).
 
 ## VioletOS integration
 
@@ -135,9 +135,12 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   above y=1420 for long drafts. Lock/focus-loss/resume preserves draft,
   cursor and transcript.
 - **Manifest and Home.** `stage3-apps/indigo-ui/manifest.txt` requests no
-  capabilities (`caps:` empty; no network, no keys, no `/data`) and only the
-  capability-scoped `ipc: connect indigo-core` grant for the live UI channel.
-  The
+  capabilities (`caps:` empty; no network, no keys, no `/data`) and no IPC
+  grant (the 3C fixture image packages indigo-ui alone). The staged live UI
+  manifest pair (`stage3-live-apps/indigo-ui/manifest.txt` +
+  `stage3-live-apps/indigo-core/manifest.txt`) adds only the mutual
+  capability-scoped `ipc: connect indigo-core` / `ipc: accept indigo-ui`
+  grants for a future separate-app live image. The
   documented test-only Home visibility patch
   (`patches/violetos-test-stage1.patch`) adds `indigo-ui` to Home's lists so
   the emulator can launch it as an open app.

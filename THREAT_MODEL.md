@@ -33,8 +33,8 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   encrypted outbound queue, idempotency/privacy) plus the live protocol v3 UI
   IPC path (core `ViewModel` publisher + typed command handler; UI client,
   state update and command emitter with bounded caps/queues and fail-closed
-  validation) are implemented and host-tested. Suites: indigo-core 115,
-  indigo-net 40, indigo-ui 32, indigo-view-model 5, xtask 12; CP4 guest-log
+  validation) are implemented and host-tested. Suites: indigo-core 116,
+  indigo-net 40, indigo-ui 33, indigo-view-model 5, xtask 12; CP4 guest-log
   and `/data` plaintext scans report 0 hits. The live UI IPC path is **not yet
   verified in a separate-process QEMU journey or on hardware**; all handset
   gates remain OPEN. The optional post-merge host smoke was skipped after the
@@ -56,7 +56,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
 | Local SQLite database and key store | Contains keys, tokens, room data; at-rest theft or tampering | Encrypted `SqliteCryptoStore` + `StoreCipher` session record at `/data/indigo-core` (DELETE journal); wrong passphrase/tamper/missing state fail closed; SIGKILL crash proof CP2; QEMU CP3/CP4 |
 | Access tokens / session credentials | Account takeover | Canonical token in `indigo-core` (encrypted session record); transiently in `indigo-net` as TLS terminator in zeroizing buffers wiped on drop/error/stop (heap-hygiene hardening; swap/dumps/allocator copies not covered), never persisted or logged; QEMU CP3/CP4 |
 | Egress / SSRF boundary | Prevent reaching `127.0.0.0/8`, RFC1918, link-local/metadata (`169.254.169.254`), loopback services, DNS rebinding and redirects | Stage 1 QEMU proof: egress guard blocks loopback/private/link-local/CGNAT/multicast/reserved and validates all DNS answers before connect; redirects refused |
-| UI integrity and sanitized rendering | Hostile room payloads (HTML/Markdown, bidi overrides, oversized JSON, images) must not execute code or mislead | Live UI IPC path implemented: core publishes only sanitized bounded `ViewModel` snapshots and accepts typed `SendMessage`/`VerifyDevice`/`Redact` commands; `indigo-ui` manifest has `caps:` empty, `ipc: connect indigo-core`, no net/data/key access; malformed/oversized/replayed/unknown messages fail closed; host unit/integration tests only (separate-app QEMU and hardware unverified) |
+| UI integrity and sanitized rendering | Hostile room payloads (HTML/Markdown, bidi overrides, oversized JSON, images) must not execute code or mislead | Live UI IPC path implemented: core publishes only sanitized bounded `ViewModel` snapshots and accepts typed `SendMessage`/`VerifyDevice`/`Redact` commands; the staged live `indigo-ui` manifest has `caps:` empty and only `ipc: connect indigo-core` (fixture manifest has no IPC grant), no net/data/key access; malformed/oversized/replayed/unknown messages fail closed; host unit/integration tests only (separate-app QEMU and hardware unverified) |
 
 ## 2. Adversaries and scope
 
@@ -115,9 +115,12 @@ Indigo splits three natures:
    already-decrypted view models only, emitting typed commands (`SendMessage`,
    `VerifyDevice`, `Redact`), and performing no network, `/data` or key/token
    operations. It connects over a second VioletOS capability-scoped IPC
-   channel (`indigo-ui: ipc: connect indigo-core` ↔ `indigo-core: ipc: accept
-   indigo-ui`; `indigo-ui` `caps:` empty) using the unchanged protocol v3
-   framing with a bounded 10-byte UI envelope inside the existing
+   channel (mutual grants staged in `stage3-live-apps/indigo-ui/manifest.txt`
+   and `stage3-live-apps/indigo-core/manifest.txt`: `ipc: connect indigo-core`
+   ↔ `ipc: accept indigo-ui`; `indigo-ui` `caps:` empty; existing stage
+   images keep their prior manifests until a separate-app live UI image is
+   packaged) using the unchanged protocol v3 framing with a bounded 10-byte UI
+   envelope inside the existing
    `MSG_SYNC_BATCH` message: `ViewModel` updates UI←core, typed `Command`
    messages UI→core, and correlated `CommandAck`/`MSG_ERROR` replies. Core
    publisher queue 4, core command queue 8, UI outbound queue 16; ViewModel
@@ -178,7 +181,8 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 
 | Control | Evidence |
 | --- | --- |
-| Split into boot-image apps with mutual `ipc:` grants (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`, no `caps: net`; `indigo-net`: `caps: net`, `ipc: accept indigo-core`; `indigo-ui`: `ipc: connect indigo-core`, `caps:` empty) | `stage1-apps/*/manifest.txt`, `stage3-apps/indigo-ui/manifest.txt`; image `/apps/.manifests` |
+| Split into boot-image apps with mutual `ipc:` grants (`indigo-core`: `ipc: connect indigo-net`, no `caps: net`; `indigo-net`: `caps: net`, `ipc: accept indigo-core`; 3C `indigo-ui` fixture manifest: `caps:` empty, no IPC) | `stage1-apps/*/manifest.txt`, `stage3-apps/indigo-ui/manifest.txt`; image `/apps/.manifests` |
+| Live separate-app UI manifest pair staged (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`; `indigo-ui`: `caps:` empty + `ipc: connect indigo-core`) | `stage3-live-apps/*/manifest.txt`; host manifest test; not yet packaged into a QEMU image |
 | `indigo-core` cannot open network sockets: AF_INET TCP and UDP both fail with `EACCES` (errno 13); `indigo-net` is the only app holding `Cap::Net` | QEMU guest log: `indigo-core: network_denied=true tcp_errno=13 udp_errno=13 expected=EACCES`; `[open] policy: indigo-core (pid 116) may not use net` |
 | `indigo-core` <-> `indigo-net` channel over `/dev/violet/ipc/listen/indigo-net` and `/dev/violet/ipc/connect/indigo-net`; runtime injects peer identity | `indigo-net: peer=indigo-core identity=ok`; `indigo-core: ipc_connected=true ... peer=indigo-net cap_net=false` |
 | Bounded request/response framing (max request 1 KiB, max response body 64 KiB), reject oversize before allocation | `indigo-core/src/framing.rs`, `indigo-net/src/framing.rs`; guest `framing_bounds max_request=1024 max_response_body=65536`; host unit tests |
@@ -233,9 +237,11 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
   `indigo-ui` no-net/no-`/data`/no-key capability boundary, and proof that a
   core ViewModel contains no identities, keys, tokens or message bodies.
 - **Caveat:** the `indigo-ui` framebuffer app's Gate 3C emulator evidence
-  still runs deterministic fixture view models; a separate `indigo-ui` +
-  `indigo-core` QEMU image/journey and all handset/hardware validation have
-  not been run. Emulator-only and handset gates remain OPEN.
+  still runs deterministic fixture view models; the live UI manifest pair is
+  staged under `stage3-live-apps/` but existing stage images keep their
+  manifests, and a separate `indigo-ui` + `indigo-core` QEMU image/journey
+  and all handset/hardware validation have not been run. Emulator-only and
+  handset gates remain OPEN.
 
 ## 5. Stage 0 security findings and blockers (historical)
 

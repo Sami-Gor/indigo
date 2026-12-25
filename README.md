@@ -28,10 +28,10 @@ and residual limits.
 
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
 |---|---|---|---|
-| `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net`, `ipc: accept indigo-ui`; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app); publishes bounded sanitized `ViewModel` updates and receives typed UI commands (`SendMessage`, `VerifyDevice`, `Redact`) over the live UI IPC channel |
+| `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` in stage images (staged live UI manifest adds `ipc: accept indigo-ui`); **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app); publishes bounded sanitized `ViewModel` updates and receives typed UI commands (`SendMessage`, `VerifyDevice`, `Redact`) over the live UI IPC channel |
 | `indigo-view-model` | shared view model + UI command schema | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`), typed `UiCommand` schema, and their bounded JSON/envelope encoding; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
-| `indigo-ui` | ui | `ipc: connect indigo-core`; `caps:` empty; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages); the Gate 3C emulator hooks still default to deterministic fixture view models; separate-app QEMU/handset execution is not yet verified. 3C layout/input verified on the emulator with fixtures; full handset sign-off pending |
+| `indigo-ui` | ui | `caps:` empty in the 3C fixture image; staged live UI manifest adds only `ipc: connect indigo-core`; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages); the Gate 3C emulator hooks still default to deterministic fixture view models; separate-app QEMU/handset execution is not yet verified. 3C layout/input verified on the emulator with fixtures; full handset sign-off pending |
 
 The shared sanitized view model and typed `UiCommand` schema live in the leaf
 `indigo-view-model` crate; `indigo-core` and `indigo-ui` both depend on it, so
@@ -49,7 +49,13 @@ dependency at all.
 `indigo-ui` ↔ `indigo-core` use a second VioletOS IPC channel
 (`/dev/violet/ipc/connect/indigo-core` ↔ `/dev/violet/ipc/listen/indigo-core`)
 over the **unchanged** protocol v3 framing (`protocol.rs` stays byte-identical
-in `indigo-core` and `indigo-net`): each UI message travels in the existing
+in `indigo-core` and `indigo-net`). Mutual grants are staged in
+`stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect indigo-net`,
+`ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
+(`caps:` empty, `ipc: connect indigo-core`); existing Stage 1 / CP / Stage 3
+E2E and 3C fixture image manifests stay unchanged (their images do not package
+both live-UI peers), and a separate-app live UI image/journey is not yet
+wired. Each UI message travels in the existing
 bounded `MSG_SYNC_BATCH` message as a 10-byte envelope (`seq u64 BE || kind
 u16 BE`) plus bounded JSON. UI←core messages are `ViewModel` updates; UI→core
 messages are typed `UiCommand`s and are acknowledged or rejected with the
@@ -102,7 +108,7 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 115, indigo-net 40, indigo-ui 32,
+- Verified baseline: suites **indigo-core 116, indigo-net 40, indigo-ui 33,
   indigo-view-model 5, xtask 12** (0 failed); `Cargo.lock` has 286 packages
   and builds use `--locked` (the UI IPC client reuses the existing pinned
   `zeroize` crate; no new package was added).
@@ -213,7 +219,7 @@ handset pending. Not closed.** The Fogona (Moto G Play 2024) and Moto G Pure han
 
 > Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
 > `cargo test --locked`
-> Runs the host test suites (indigo-core 115, indigo-net 40, indigo-ui 32, indigo-view-model 5, xtask 12).
+> Runs the host test suites (indigo-core 116, indigo-net 40, indigo-ui 33, indigo-view-model 5, xtask 12).
 > Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`

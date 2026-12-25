@@ -92,14 +92,19 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 ### Live UI IPC (`indigo-ui` ↔ `indigo-core`)
 
 - `indigo-ui` connects to `/dev/violet/ipc/connect/indigo-core`; `indigo-core`
-  owns `/dev/violet/ipc/listen/indigo-core`. Mutual boot-image grants are
-  `indigo-ui: ipc: connect indigo-core` and `indigo-core: ipc: accept
-  indigo-ui`. `indigo-ui` requests **no capabilities** (`caps:` empty), has no
+  owns `/dev/violet/ipc/listen/indigo-core`. The mutual boot-image grants are
+  staged in `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect
+  indigo-net`, `ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
+  (`caps:` empty, `ipc: connect indigo-core`). Existing Stage 1/CP/Stage 3 E2E
+  and 3C fixture image manifests are unchanged so those images (which do not
+  package both peers) still build; the separate-app live UI image is not yet
+  packaged. `indigo-ui` requests **no capabilities** (`caps:` empty), has no
   `Cap::Net`, no `/data` access and no key or token access; its only
   dependencies are `indigo-view-model`, `libc` (display/input ABI) and the
   existing workspace-pinned `zeroize` crate for `Zeroizing` command buffers.
-  `indigo-core` keeps **no `Cap::Net`** and its default build still has no
-  dependency on `indigo-ui`.
+  `indigo-core` keeps **no `Cap::Net`**, its stage image manifest keeps only
+  `ipc: connect indigo-net`, and its default build still has no dependency on
+  `indigo-ui`.
 - **No protocol v3 change:** `indigo-core/src/protocol.rs` and
   `indigo-net/src/protocol.rs` remain byte-identical and unchanged. The UI
   channel carries messages in the existing bounded `MSG_SYNC_BATCH` message
