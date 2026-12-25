@@ -195,32 +195,38 @@ otherwise `~/Library/Android/sdk/ndk/28.2.13676358`).
 cargo test --locked --workspace
 cargo audit --file Cargo.lock
 
+# The QEMU guest runners are xtask subcommands (`cargo xtask probe`,
+# `cargo xtask stage1`, `cargo xtask stage2-cp1`..`stage2-cp4`, each taking an
+# optional [image-dir]; `cargo xtask run <kind>` is a legacy alias). The
+# original root Python scripts remain in the tree until the stage workflows
+# are switched to xtask.
+
 # Stage 1: build, package into the QEMU image, run the guest proof
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage1-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage1-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos python3 run_stage1.py
+VIOLETOS_DIR=/path/to/violetos cargo xtask stage1
 
 # Stage 2 CP1: build (cp1-proof features) and run against a CP1-packaged image
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp1-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp1.py
+VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp1
 
 # Stage 2 CP2: build, package (test-only unlock file + Home visibility patch),
 # and run the two-boot crash/reboot proof
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp2-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp2-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp2.py
+VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp2
 
 # Stage 2 CP3/CP4 need the throwaway test homeserver state
 # (scripts/test-homeserver-start.sh + test-homeserver-test-config.py):
 # CP3: password login + encrypted session restore
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp3-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp3-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp3.py
+VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp3
 
 # CP4: minimal /sync + SAS + trust two-boot round-trip
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp4-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp4-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos python3 run_stage2_cp4.py
+VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp4
 
 # Stage 3 E2E journey (needs the throwaway test homeserver running):
 # P1 first boot -> P2 session -> P3 TLS 1.3 message round-trip -> P4 lock/unlock
