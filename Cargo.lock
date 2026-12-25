@@ -904,6 +904,7 @@ version = "0.0.0"
 dependencies = [
  "getrandom 0.3.4",
  "indigo-ui",
+ "indigo-view-model",
  "matrix-sdk-crypto",
  "matrix-sdk-sqlite",
  "matrix-sdk-store-encryption",
@@ -932,7 +933,14 @@ dependencies = [
 name = "indigo-ui"
 version = "0.0.0"
 dependencies = [
+ "indigo-view-model",
  "libc",
+]
+
+[[package]]
+name = "indigo-view-model"
+version = "0.0.0"
+dependencies = [
  "serde",
  "serde_json",
 ]

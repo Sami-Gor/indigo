@@ -1,15 +1,16 @@
-//! Read-only, sanitized view-model accessor for `indigo-ui`.
+//! Read-only, sanitized view-model accessor for the shared
+//! `indigo-view-model` types used by `indigo-ui`.
 //!
 //! This is the single additive boundary between existing `indigo-core` state
 //! and the framebuffer UI: one additive view-model type
-//! ([`indigo_ui::view::ViewModel`]) and one read-only accessor
+//! ([`indigo_view_model::ViewModel`]) and one read-only accessor
 //! ([`view_model`]). It never exposes keys, cipher state, the access token,
 //! user/device identifiers, room IDs or message plaintext — only identity
 //! presence, outbound queue counts and sync backoff state, rendered as static
 //! system lines.
 #![forbid(unsafe_code)]
 
-use indigo_ui::view::{Line, LineKind, Status, ViewModel};
+use indigo_view_model::{Line, LineKind, Status, ViewModel};
 
 use crate::backoff::BackoffState;
 use crate::machine::CoreMachine;
