@@ -26,6 +26,7 @@ pub mod secret;
 pub mod store;
 pub mod sync;
 pub mod trust;
+pub mod ui_ipc;
 pub mod view;
 
 /// Stage marker.
@@ -64,7 +65,9 @@ mod manifest_tests {
                     !words.iter().any(|w| w == "net"),
                     "indigo-core must not request caps: net"
                 );
-                panic!("indigo-core manifest must not request any capability, found caps: {words:?}");
+                panic!(
+                    "indigo-core manifest must not request any capability, found caps: {words:?}"
+                );
             }
             assert_ne!(key, "serve", "indigo-core must not hold a serve: grant");
         }
@@ -76,6 +79,61 @@ mod manifest_tests {
         // The only manifest grant is the mutual IPC connect to indigo-net.
         let ipc: Vec<&(String, Vec<String>)> = entries.iter().filter(|(k, _)| k == "ipc").collect();
         assert_eq!(ipc.len(), 1, "expected exactly one ipc: grant");
-        assert_eq!(ipc[0].1, vec!["connect".to_string(), "indigo-net".to_string()]);
+        assert_eq!(
+            ipc[0].1,
+            vec!["connect".to_string(), "indigo-net".to_string()]
+        );
+    }
+
+    #[test]
+    fn live_ui_manifest_grants_only_the_ui_and_net_ipc_peers() {
+        const LIVE_CORE: &str = include_str!("../../stage3-live-apps/indigo-core/manifest.txt");
+        const LIVE_UI: &str = include_str!("../../stage3-live-apps/indigo-ui/manifest.txt");
+        let parse = |text: &str| -> Vec<(String, Vec<String>)> {
+            text.lines()
+                .filter_map(|raw| {
+                    let line = raw.split('#').next().unwrap_or("").trim();
+                    if line.is_empty() {
+                        return None;
+                    }
+                    let (key, rest) = line.split_once(':').expect("manifest key: value");
+                    Some((
+                        key.trim().to_string(),
+                        rest.split_whitespace().map(str::to_string).collect(),
+                    ))
+                })
+                .collect()
+        };
+        let core = parse(LIVE_CORE);
+        assert!(!LIVE_CORE.contains("caps: net"));
+        assert!(!core.iter().any(|(k, _)| k == "caps" || k == "serve"));
+        let core_ipc: Vec<&Vec<String>> = core
+            .iter()
+            .filter(|(k, _)| k == "ipc")
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(
+            core_ipc,
+            vec![
+                &vec!["connect".to_string(), "indigo-net".to_string()],
+                &vec!["accept".to_string(), "indigo-ui".to_string()]
+            ]
+        );
+        let ui = parse(LIVE_UI);
+        for (key, words) in &ui {
+            if key == "caps" {
+                assert!(words.is_empty(), "live indigo-ui must request no caps");
+            }
+            assert_ne!(key, "serve");
+        }
+        let ui_ipc: Vec<&Vec<String>> = ui
+            .iter()
+            .filter(|(k, _)| k == "ipc")
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(
+            ui_ipc,
+            vec![&vec!["connect".to_string(), "indigo-core".to_string()]]
+        );
     }
 }

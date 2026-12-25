@@ -935,6 +935,7 @@ version = "0.0.0"
 dependencies = [
  "indigo-view-model",
  "libc",
+ "zeroize",
 ]
 
 [[package]]

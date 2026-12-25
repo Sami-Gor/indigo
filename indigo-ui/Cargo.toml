@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 indigo-view-model = { path = "../indigo-view-model" }
 libc = "0.2"
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [[bin]]
 name = "indigo-ui"

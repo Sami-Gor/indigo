@@ -18,32 +18,55 @@
 
 An end-to-end-encrypted Matrix client for VioletOS.
 
-Indigo splits the client across two capability-scoped VioletOS apps — a
-network-denied crypto core and a network-only worker — connected by bounded
-IPC. See [THREAT_MODEL.md](THREAT_MODEL.md) for assets, adversaries and
-residual limits.
+Indigo splits the client across capability-scoped VioletOS apps — a
+network-denied crypto core, a network-only worker, and a minimal framebuffer
+UI that holds no network, data-store or key capability — connected by bounded
+protocol v3 IPC. See [THREAT_MODEL.md](THREAT_MODEL.md) for assets, adversaries
+and residual limits.
 
 ## Architecture
 
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
 |---|---|---|---|
-| `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` only; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app) |
-| `indigo-view-model` | shared view model | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`) and their JSON encoding only; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
+| `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` in stage images (staged live UI manifest adds `ipc: accept indigo-ui`); **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app); publishes bounded sanitized `ViewModel` updates and receives typed UI commands (`SendMessage`, `VerifyDevice`, `Redact`) over the live UI IPC channel |
+| `indigo-view-model` | shared view model + UI command schema | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`), typed `UiCommand` schema, and their bounded JSON/envelope encoding; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
-| `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; renders deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented (shared sanitized `ViewModel` type in `indigo-view-model` and read-only core accessor `indigo_core::view::view_model` exist). 3C layout/input verified on the emulator; full handset sign-off pending |
+| `indigo-ui` | ui | `caps:` empty in the 3C fixture image; staged live UI manifest adds only `ipc: connect indigo-core`; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages); the Gate 3C emulator hooks still default to deterministic fixture view models; separate-app QEMU/handset execution is not yet verified. 3C layout/input verified on the emulator with fixtures; full handset sign-off pending |
 
-The shared sanitized view model lives in the leaf `indigo-view-model` crate;
-`indigo-core` and `indigo-ui` both depend on it, so default `indigo-core`
-builds have no dependency on `indigo-ui`. The test-only `e2e-proof` feature
-optionally enables the existing Stage 3 E2E UI module.
+The shared sanitized view model and typed `UiCommand` schema live in the leaf
+`indigo-view-model` crate; `indigo-core` and `indigo-ui` both depend on it, so
+default `indigo-core` builds have no dependency on `indigo-ui`. The test-only
+`e2e-proof` feature optionally enables the existing Stage 3 E2E UI module.
 
-The two apps talk over `/dev/violet/ipc/connect/indigo-net` ↔
+`indigo-core` ↔ `indigo-net` talk over `/dev/violet/ipc/connect/indigo-net` ↔
 `/dev/violet/ipc/listen/indigo-net` with protocol v3: 20-byte header carrying
 a monotonic `session_seq` (u32 BE, per session and direction) for replay
 protection over VioletOS's capability-scoped IPC channel, bounded frames
 (16 KiB payload, 64 KiB request, 256 KiB response/sync, 1 MiB receive queue),
 strict validation before allocation. `indigo-core` has no HTTP/TLS/socket
 dependency at all.
+
+`indigo-ui` ↔ `indigo-core` use a second VioletOS IPC channel
+(`/dev/violet/ipc/connect/indigo-core` ↔ `/dev/violet/ipc/listen/indigo-core`)
+over the **unchanged** protocol v3 framing (`protocol.rs` stays byte-identical
+in `indigo-core` and `indigo-net`). Mutual grants are staged in
+`stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect indigo-net`,
+`ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
+(`caps:` empty, `ipc: connect indigo-core`); existing Stage 1 / CP / Stage 3
+E2E and 3C fixture image manifests stay unchanged (their images do not package
+both live-UI peers), and a separate-app live UI image/journey is not yet
+wired. Each UI message travels in the existing
+bounded `MSG_SYNC_BATCH` message as a 10-byte envelope (`seq u64 BE || kind
+u16 BE`) plus bounded JSON. UI←core messages are `ViewModel` updates; UI→core
+messages are typed `UiCommand`s and are acknowledged or rejected with the
+existing `MSG_ERROR` codes. Caps/queues: ViewModel ≤ 64 KiB (64 transcript
+lines, 32 KiB per line, 16 KiB draft, 512 B banner), command ≤ 16 KiB, core
+publisher queue 4, core command queue 8, UI outbound queue 16; a full queue
+returns backpressure/`E_QUEUE_FULL`, and malformed, oversized, replayed,
+wrong-direction or unknown messages fail closed. The core validates the
+injected `violet-ipc 1 indigo-ui` peer identity line before serving frames and
+never puts keys, tokens or identifiers into a ViewModel. Command/envelope and
+wire buffers are zeroized; no message bodies or identifiers are logged.
 
 ## Status
 
@@ -74,22 +97,27 @@ dependency at all.
   rollback of `/data` remains outside this in-app check.
 - Stage progression is held at **host-side Stage 3**: jittered sync backoff,
   encrypted capped outbound queue, stable transaction ids with retry
-  classification and privacy defaults in `indigo-core`. The minimal
-  `indigo-ui` framebuffer view is fixture-driven (live IPC wiring to
-  `indigo-core` not yet implemented) and now covers Gate 3C layout/input on the
-  emulator; Stage 3 device execution and full handset sign-off remain open.
+  classification and privacy defaults in `indigo-core`. The live UI IPC path
+  is implemented and **host-tested only**: `indigo-core` has a bounded
+  `ViewModel` publisher and typed command handler (`indigo_core::ui_ipc`), and
+  `indigo-ui` has the matching client, state-update merge and command emitter
+  (`indigo_ui::ipc`). The minimal framebuffer view's Gate 3C emulator evidence
+  still uses deterministic fixture view models; a separate-process
+  `indigo-ui` + `indigo-core` QEMU journey, Stage 3 device execution and full
+  handset sign-off remain open/unverified.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 104, indigo-net 40, indigo-ui 10,
-  indigo-view-model 2** (0 failed); `Cargo.lock` has 286 packages and builds
-  use `--locked`.
+- Verified baseline: suites **indigo-core 116, indigo-net 40, indigo-ui 33,
+  indigo-view-model 5, xtask 12** (0 failed); `Cargo.lock` has 286 packages
+  and builds use `--locked` (the UI IPC client reuses the existing pinned
+  `zeroize` crate; no new package was added).
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
 - **Open gates (not closed):** **3C layout/input verified on emulator**
-  (minimal `indigo-ui` fixture-driven view; live IPC wiring to `indigo-core`
-  not yet implemented; evidence in
-  [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md));
+  (minimal `indigo-ui` fixture-driven view; the live UI IPC client/server path
+  is host-tested but not yet exercised as a separate-app QEMU journey;
+  evidence in [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md));
   **full 3C (handset touch/display/frame budget) pending**, **3D handset
   pending**, Stage 3 device execution, and the Fogona (Moto G Play 2024) and
   Moto G Pure handset gates. Handset verification is requested in
@@ -141,12 +169,14 @@ dependency at all.
 - **Stage 3 — merged, host-side (device execution still open):** jittered
   sync backoff, encrypted capped outbound queue, stable transaction ids with
   retry classification and privacy defaults in `indigo-core`; host-side only,
-  not yet run on a device. Landed a minimal `indigo-ui` framebuffer view
-  (fixture-driven; live IPC wiring to `indigo-core` not yet implemented) for
+  not yet run on a device. Landed a minimal `indigo-ui` framebuffer view for
   Gate 3C **layout/input verified on emulator** (3C-01..05, fixture view
   models, host-rendered frame hashes matched, screenshots in
-  `output/stage3-3c/`); **full 3C (handset touch/display/frame budget)
-  pending. 3D: handset pending. Not closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
+  `output/stage3-3c/`) and, separately, implemented the live protocol v3 UI
+  IPC path (core ViewModel publisher + typed command handler; UI client +
+  state update + command emitter) with host tests; the separate-process
+  emulator journey is not yet run and **full 3C (handset touch/display/frame
+  budget) pending. 3D: handset pending. Not closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
   first boot -> session create -> TLS 1.3 message round-trip -> lock/unlock
   -> reboot/resume -> stanza persistence -> clean shutdown) is **PASS
   (emulator journey)** with evidence in `output/stage3-e2e.json` /
@@ -155,11 +185,12 @@ dependency at all.
   the handset-only checks stay pending in `tools/e2e/hil.md` +
   `tools/run_stage3_hil.py` (SKIPs cleanly without a device).
 
-All verification is QEMU AArch64 only so far. Stage 3 device execution
+All verification is QEMU AArch64 only so far; the new live UI IPC path has
+host tests only, not an emulator or hardware run. Stage 3 device execution
 remains open. **3C: layout/input verified on emulator (indigo-ui minimal
-fixture-driven view; live IPC wiring to indigo-core not yet implemented); full
-3C (handset touch/display/frame budget) pending. 3D: handset pending. Not
-closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
+fixture-driven view; live UI IPC path implemented and host-tested, separate
+app run pending); full 3C (handset touch/display/frame budget) pending. 3D:
+handset pending. Not closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
 **OPEN** — handset verification is requested in
 [#6](https://github.com/Sami-Gor/indigo/issues/6).
 
@@ -188,7 +219,7 @@ closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
 
 > Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
 > `cargo test --locked`
-> Runs the host test suites (indigo-core 104, indigo-net 40, indigo-ui 10, indigo-view-model 2).
+> Runs the host test suites (indigo-core 116, indigo-net 40, indigo-ui 33, indigo-view-model 5, xtask 12).
 > Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`

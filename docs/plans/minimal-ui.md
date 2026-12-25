@@ -4,8 +4,11 @@ Status: **M1–M3 implemented for the emulator layout/input milestone.**
 3C-01..05 are recorded as **PASS (emulator, layout/input)** in
 [`output/stage3-emulator-results.md`](../../output/stage3-emulator-results.md)
 with reproducible evidence and screenshots under `output/stage3-3c/`.
-The emulator renders deterministic fixture view models; live IPC wiring from
-`indigo-core` to `indigo-ui` is not yet implemented.
+The emulator evidence renders deterministic fixture view models. The live
+protocol v3 UI IPC path (core `ViewModel` publisher + typed command handler;
+UI client, state update and command emitter) is now implemented and
+host-tested; a separate-process emulator run and hardware validation are not
+yet done.
 **Full Gate 3C remains OPEN pending handset touch/display/frame-budget
 sign-off, and Gate 3D remains OPEN pending a handset.** Emulator evidence
 alone does not close either gate.
@@ -35,10 +38,11 @@ and input checks on the VioletOS AArch64 emulator:
   bodies beyond the sanitized view model it is given.
 - A general-purpose text editor or IME; only the minimum keyboard surface
   needed to test occlusion and input.
-- Live `indigo-core` ↔ `indigo-ui` IPC wiring: the view-model type,
-  read-only core accessor and JSON serialization are landed, but this
-  milestone runs the app with deterministic fixtures for the 3C emulator
-  hooks and leaves `indigo-core`'s manifest/IPC grants unchanged.
+- Live `indigo-core` ↔ `indigo-ui` IPC wiring in the 3C fixture harness: the
+  live path is implemented and host-tested (`indigo-core/src/ui_ipc.rs`,
+  `indigo-ui/src/ipc.rs`), but the 3C emulator harness still runs
+  deterministic fixtures and a separate-process emulator journey/hardware
+  validation remains open.
 
 ## Implemented interface: indigo-ui ↔ indigo-core
 
@@ -64,19 +68,29 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   on it, so default `indigo-core` builds have no dependency on `indigo-ui`.
   The test-only `e2e-proof` feature still enables the existing Stage 3 E2E UI
   module.
-- `ViewModel::to_json_bytes` / `from_json_bytes` are the IPC message body
-  defined for future wiring (not yet wired); the serialized bytes travel over
-  the unchanged protocol v3 framing (`protocol.rs` stays byte-identical in
-  `indigo-core` and `indigo-net`). The app currently renders deterministic
-  fixture view models.
+- `ViewModel::to_bounded_json_bytes` / `from_bounded_json_bytes` enforce the
+  live IPC caps (≤ 65,536 bytes, ≤ 64 lines, ≤ 32,768 bytes/line, ≤ 16,384
+  draft, ≤ 512 banner) and `UiCommand` carries typed `SendMessage` /
+  `VerifyDevice` / `Redact` commands with bounded fields. The serialized bytes
+  travel in a 10-byte UI envelope (`seq u64 BE || kind u16 BE`) inside the
+  existing bounded `MSG_SYNC_BATCH` protocol v3 message
+  (`protocol.rs` stays byte-identical in `indigo-core` and `indigo-net`); the
+  UI channel is `/dev/violet/ipc/connect/indigo-core` ↔
+  `/dev/violet/ipc/listen/indigo-core` with mutual manifest grants. Malformed,
+  oversized, replayed, unknown or wrong-direction messages fail closed;
+  bounded queues/backpressure (core publisher 4, core command queue 8, UI
+  outbound queue 16) and `Zeroizing` command/envelope/frame buffers apply. The
+  3C app still renders deterministic fixture view models until the
+  separate-app emulator journey is wired.
 - **Single read-only core accessor:** `indigo_core::view::view_model(machine,
   queue, backoff) -> ViewModel` derives a bounded, sanitized snapshot from
   existing core state — identity presence booleans, outbound queue length, and
   sync backoff attempt count/degraded flag, rendered as static system lines.
   It never exposes keys, cipher state, the access token, user/device
   identifiers, room IDs or message plaintext. This is the only additive
-  view-model surface in `indigo-core` (its manifest stays `ipc: connect
-  indigo-net` only; no `Cap::Net`).
+  view-model surface in `indigo-core` (its stage manifest keeps no caps, no
+  `Cap::Net` and only `ipc: connect indigo-net`; the staged live UI manifest
+  under `stage3-live-apps/` adds `ipc: accept indigo-ui`).
 
 ## VioletOS integration
 
@@ -121,7 +135,12 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   above y=1420 for long drafts. Lock/focus-loss/resume preserves draft,
   cursor and transcript.
 - **Manifest and Home.** `stage3-apps/indigo-ui/manifest.txt` requests no
-  capabilities (`caps:` empty; no network, no keys, no `/data`). The
+  capabilities (`caps:` empty; no network, no keys, no `/data`) and no IPC
+  grant (the 3C fixture image packages indigo-ui alone). The staged live UI
+  manifest pair (`stage3-live-apps/indigo-ui/manifest.txt` +
+  `stage3-live-apps/indigo-core/manifest.txt`) adds only the mutual
+  capability-scoped `ipc: connect indigo-core` / `ipc: accept indigo-ui`
+  grants for a future separate-app live image. The
   documented test-only Home visibility patch
   (`patches/violetos-test-stage1.patch`) adds `indigo-ui` to Home's lists so
   the emulator can launch it as an open app.

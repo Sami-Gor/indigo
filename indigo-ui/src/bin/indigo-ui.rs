@@ -3,9 +3,11 @@
 //! Maps `/dev/violet/screen` and `/dev/violet/events`, renders the deterministic
 //! minimal view below the 32-row Violet System band, and drives the Gate 3C
 //! layout/input hooks. It never opens a socket, holds keys or reads
-//! `/data/indigo-core`: all display data comes from the sanitized view model
-//! (fixtures for the 3C emulator run; the core accessor in `indigo_core::view`
-//! produces the same type for the IPC path).
+//! `/data/indigo-core`: all display data comes from the sanitized view model.
+//! This binary's emulator harness uses deterministic fixtures; the matching
+//! live IPC client/renderer path is implemented in `indigo_ui::ipc` over the
+//! unchanged protocol v3 framing (host-tested; separate-app emulator run and
+//! hardware validation pending).
 //!
 //! Test hooks:
 //! - tap the status bar (`y 32..120`): cycle the deterministic 3C fixtures
@@ -20,12 +22,10 @@ use std::io::ErrorKind;
 
 use indigo_ui::fb::{self, RawEvent, Screen};
 use indigo_ui::input::{
-    fixture_view_model, UiEvent, UiState, FIXTURE_COUNT, FOCUS_GAINED, FOCUS_LOST,
-    GHOST_RADIUS_PX, KEY_DOWN, LIFECYCLE, LIFECYCLE_QUIT, TAP_DEBOUNCE_US, TEXT, TOUCH_DOWN,
+    fixture_view_model, UiEvent, UiState, FIXTURE_COUNT, FOCUS_GAINED, FOCUS_LOST, GHOST_RADIUS_PX,
+    KEY_DOWN, LIFECYCLE, LIFECYCLE_QUIT, TAP_DEBOUNCE_US, TEXT, TOUCH_DOWN,
 };
-use indigo_ui::render::{
-    self, caret_rect, frame_hash, render, BAND_ROWS, HEIGHT, WIDTH,
-};
+use indigo_ui::render::{self, caret_rect, frame_hash, render, BAND_ROWS, HEIGHT, WIDTH};
 use indigo_ui::theme::Theme;
 
 /// Idle wait budget: 33 ms -> the loop wakes at least ~30 times a second
@@ -86,19 +86,17 @@ fn is_debounced(state: &UiState, x: i32, y: i32, t_us: u64) -> bool {
 }
 
 /// Apply one raw VioletOS event. Returns true when the loop should exit.
-fn handle_event(
-    state: &mut UiState,
-    fixture: &mut usize,
-    ev: RawEvent,
-    dirty: &mut bool,
-) -> bool {
+fn handle_event(state: &mut UiState, fixture: &mut usize, ev: RawEvent, dirty: &mut bool) -> bool {
     match ev.kind {
         TOUCH_DOWN => {
             println!("indigo-ui: touch x={} y={} t_us={}", ev.x, ev.y, ev.t_us);
             if ev.y < BAND_ROWS as i32 {
                 // Display filters the band before events reach the app; if this
                 // ever arrives anyway it is rejected by UiState and never acts.
-                println!("indigo-ui: band_touch_ignored x={} y={} t_us={}", ev.x, ev.y, ev.t_us);
+                println!(
+                    "indigo-ui: band_touch_ignored x={} y={} t_us={}",
+                    ev.x, ev.y, ev.t_us
+                );
             } else if is_debounced(state, ev.x, ev.y, ev.t_us) {
                 let dt = state
                     .last_tap_us
@@ -279,4 +277,3 @@ fn main() {
     }
     println!("indigo-ui: exit reason=clean");
 }
-
