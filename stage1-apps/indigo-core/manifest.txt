@@ -1,3 +1,5 @@
-# Stage 1 crypto-core boundary: zero Cap::Net; only the mutual IPC grant to indigo-net.
+# Stage 1 crypto-core boundary: zero Cap::Net; mutual IPC grants to indigo-net
+# (network proxy) and indigo-ui (sanitized ViewModel publisher / typed commands).
 ipc: connect indigo-net
-why: Use bounded capability-scoped IPC to ask indigo-net for Matrix versions
+ipc: accept indigo-ui
+why: Use bounded capability-scoped IPC for the indigo-net proxy and live sanitized ViewModel UI updates

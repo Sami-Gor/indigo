@@ -1,2 +1,3 @@
 caps:
-why: Minimal framebuffer UI for Gate 3C layout/input verification (no network, no keys, no /data)
+ipc: connect indigo-core
+why: Render sanitized ViewModels and emit typed user commands over capability-scoped IPC (no network, no keys, no /data)

@@ -26,6 +26,7 @@ pub mod secret;
 pub mod store;
 pub mod sync;
 pub mod trust;
+pub mod ui_ipc;
 pub mod view;
 
 /// Stage marker.
@@ -64,7 +65,9 @@ mod manifest_tests {
                     !words.iter().any(|w| w == "net"),
                     "indigo-core must not request caps: net"
                 );
-                panic!("indigo-core manifest must not request any capability, found caps: {words:?}");
+                panic!(
+                    "indigo-core manifest must not request any capability, found caps: {words:?}"
+                );
             }
             assert_ne!(key, "serve", "indigo-core must not hold a serve: grant");
         }
@@ -73,9 +76,17 @@ mod manifest_tests {
             let l = l.split('#').next().unwrap_or("").trim();
             l.starts_with("serve:") || l == "serve"
         }));
-        // The only manifest grant is the mutual IPC connect to indigo-net.
+        // The only manifest grants are the mutual IPC grants to indigo-net
+        // (network proxy) and indigo-ui (live UI channel).
         let ipc: Vec<&(String, Vec<String>)> = entries.iter().filter(|(k, _)| k == "ipc").collect();
-        assert_eq!(ipc.len(), 1, "expected exactly one ipc: grant");
-        assert_eq!(ipc[0].1, vec!["connect".to_string(), "indigo-net".to_string()]);
+        assert_eq!(ipc.len(), 2, "expected exactly two ipc: grants");
+        assert_eq!(
+            ipc[0].1,
+            vec!["connect".to_string(), "indigo-net".to_string()]
+        );
+        assert_eq!(
+            ipc[1].1,
+            vec!["accept".to_string(), "indigo-ui".to_string()]
+        );
     }
 }
