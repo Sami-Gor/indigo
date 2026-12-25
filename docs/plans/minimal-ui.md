@@ -45,7 +45,8 @@ and input checks on the VioletOS AArch64 emulator:
 `indigo-ui` stays a pure presentation crate: no sockets, no keys, no
 `/data/indigo-core` access, no background threads beyond the render loop.
 
-**Shared view model (`indigo-ui/src/view.rs`, serde-serializable):**
+**Shared view model (`indigo-view-model/src/lib.rs`, serde-serializable;
+`indigo-ui/src/view.rs` re-exports it):**
 
 ```rust
 pub struct ViewModel {
@@ -58,6 +59,11 @@ pub struct ViewModel {
 pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing | System
 ```
 
+- The shared types live in the leaf crate `indigo-view-model`, which has only
+  `serde`/`serde_json` dependencies; both `indigo-core` and `indigo-ui` depend
+  on it, so default `indigo-core` builds have no dependency on `indigo-ui`.
+  The test-only `e2e-proof` feature still enables the existing Stage 3 E2E UI
+  module.
 - `ViewModel::to_json_bytes` / `from_json_bytes` are the IPC message body
   defined for future wiring (not yet wired); the serialized bytes travel over
   the unchanged protocol v3 framing (`protocol.rs` stays byte-identical in
