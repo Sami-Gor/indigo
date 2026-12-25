@@ -6,7 +6,7 @@ Date: 2026-12-22
 > Rust 1.91.1 toolchain recorded here are the Stage 0 baseline. Blockers A
 > and B were resolved by the combined VioletOS pin `23da419e` at Stage 1
 > (`STAGE1_REPORT.md`); the current toolchain pin is Rust 1.98.1 and Stage 2
-> is complete through CP4 at `main` `a9e9a5f` (see `README.md`).
+> is complete through CP4 at `main` `8088c7fa736e2cffb98214be139acda637cef84f` (see `README.md`).
 
 ## 1. Pins and exact toolchain
 

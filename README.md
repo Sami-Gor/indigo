@@ -28,8 +28,14 @@ residual limits.
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
 |---|---|---|---|
 | `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` only; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app) |
+| `indigo-view-model` | shared view model | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`) and their JSON encoding only; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
-| `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; renders deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented (shared sanitized `ViewModel` type and read-only core accessor `indigo_core::view::view_model` exist). 3C layout/input verified on the emulator; full handset sign-off pending |
+| `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; renders deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented (shared sanitized `ViewModel` type in `indigo-view-model` and read-only core accessor `indigo_core::view::view_model` exist). 3C layout/input verified on the emulator; full handset sign-off pending |
+
+The shared sanitized view model lives in the leaf `indigo-view-model` crate;
+`indigo-core` and `indigo-ui` both depend on it, so default `indigo-core`
+builds have no dependency on `indigo-ui`. The test-only `e2e-proof` feature
+optionally enables the existing Stage 3 E2E UI module.
 
 The two apps talk over `/dev/violet/ipc/connect/indigo-net` ↔
 `/dev/violet/ipc/listen/indigo-net` with protocol v3: 20-byte header carrying
@@ -75,8 +81,9 @@ dependency at all.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 104, indigo-net 40, indigo-ui 10**
-  (0 failed); `Cargo.lock` has 285 packages and builds use `--locked`.
+- Verified baseline: suites **indigo-core 104, indigo-net 40, indigo-ui 10,
+  indigo-view-model 2** (0 failed); `Cargo.lock` has 286 packages and builds
+  use `--locked`.
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
 - **Open gates (not closed):** **3C layout/input verified on emulator**
@@ -107,7 +114,7 @@ dependency at all.
   and `indigo-net` (`Cap::Net`) over capability-scoped IPC; egress guard
   blocks loopback, private and link-local ranges plus DNS rebinding and
   redirects; bounded TLS 1.3 proxy of `/_matrix/client/versions`.
-- **Stage 2 — complete through CP4 (landed on `main` at `a9e9a5f`):**
+- **Stage 2 — complete through CP4 (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`):**
   - **CP0** — design, pinned toolchain and dependency set ([STAGE2_DESIGN.md](STAGE2_DESIGN.md)).
   - **CP1** — in-memory `OlmMachine` (identity, one-time keys, sign/verify,
     Olm/Megolm roundtrip) and full-duplex IPC (PING/PONG, multi-chunk
@@ -119,11 +126,11 @@ dependency at all.
     (`session-key.enc` + `session.enc`), single-instance guard, and a
     two-boot SIGKILL crash/reboot proof (5 real SIGKILLs mid-write, store
     integrity and identity/Megolm recovery, stale-boot guard reclaim).
-  - **CP3** (`38aafa1`) — password/token login and encrypted session restore
+  - **CP3** (pre-rewrite commit, no longer available) — password/token login and encrypted session restore
     through `indigo-net` against the local throwaway test homeserver; live
     sync request over capability-scoped IPC; wrong passphrase fails closed
     (`E_STORE_UNLOCK`).
-  - **CP4** (`27661f4`..`58bae55`, merged at `a9e9a5f`) — minimal classic
+  - **CP4** (pre-rewrite commits, no longer available; merged on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) — minimal classic
     `GET /v3/sync` parse + `next_batch` persistence in the encrypted crypto
     store, `/keys/query` cross-signing status, spec-correct `m.sas.v1` SAS
     (ephemeral X25519 + HKDF-SHA256 via vodozemac), explicit-only
@@ -174,14 +181,14 @@ closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
   `$VIOLETOS_DIR/build/cas/musl/*/sysroot`).
 - VioletOS pinned at `262b9f2ac2a462dc34b758f72cc566b5e422dd0c`
   ([violetos-pin.txt](violetos-pin.txt)).
-- `Cargo.lock` is committed; builds use `--locked` (285 packages).
+- `Cargo.lock` is committed; builds use `--locked` (286 packages).
   `cargo audit --file Cargo.lock` reports 0 vulnerabilities, 0 warnings.
 
 ## Building
 
 > Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
 > `cargo test --locked`
-> Runs the host test suites (indigo-core 104, indigo-net 40, indigo-ui 10).
+> Runs the host test suites (indigo-core 104, indigo-net 40, indigo-ui 10, indigo-view-model 2).
 > Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`

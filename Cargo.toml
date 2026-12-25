@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["indigo-core", "indigo-net", "indigo-ui", "xtask"]
+members = ["indigo-core", "indigo-net", "indigo-ui", "indigo-view-model", "xtask"]
 exclude = ["vendor/matrix-sdk-sqlite"]
 
 [workspace.package]

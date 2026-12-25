@@ -21,7 +21,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # Deterministic timestamp shared by macOS and container builds. Fixed constant
 # (the container build context excludes .git, so git log is unavailable there);
-# equals the base commit c85ad07 timestamp, 2026-12-22T17:07:33Z.
+# equals the base (pre-rewrite commit, no longer available) timestamp, 2026-12-22T17:07:33Z.
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1797959253}"
 
 # Locate the pinned VioletOS tool sources (relro_seal.rs, no-unwind.ld).

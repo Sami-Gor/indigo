@@ -2,12 +2,12 @@
 
 Status: **Checkpoint 0 design, revised through Checkpoint 4** (CP1–CP4
 implementation status/evidence in sections 10–12; Stage 2 is complete and
-landed on `main` at `a9e9a5f`, pushed).
+landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`, pushed).
 Branch (historical origin): `stage2-core` at `$HOME/indigo-agent-d`, cut
-from `main` (`4c122e2`) with `stage1-fixes` (`1fabc1c`) and `test-infra`
-(`0fbccc2`) merged into the branch. Current repository state: `main` at
-`a9e9a5f` (pushed); `stage2-cp4` kept locally at `58bae55` as the pre-merge
-rollback reference; `stage2-cp3` (`38aafa1`) deleted from the remote.
+from `main` (pre-rewrite commit, no longer available) with `stage1-fixes` (pre-rewrite commit, no longer available) and `test-infra`
+(pre-rewrite commit, no longer available) merged into the branch. Current repository state: `main` at
+`8088c7fa736e2cffb98214be139acda637cef84f` (pushed); `stage2-cp4` kept locally at a pre-rewrite commit, no longer available, as the pre-merge
+rollback reference; `stage2-cp3` (pre-rewrite commit, no longer available) deleted from the remote.
 VioletOS baseline: `23da419e3160384100f50df33b4c36ab7ba1661a` in the fresh
 worktree `$HOME/violetos-agent-d` (no uncommitted patches; packaging
 applies only the documented test-only Home visibility patch).
@@ -753,7 +753,7 @@ the ring never loses an entire window silently.
 
 At design time each checkpoint was committed on `stage2-core` with no
 merge/push and a stop-and-report. Stage 2 has since been landed and pushed on
-`main` (`a9e9a5f`); CP5/CP6 scope was folded into CP4 (see §12). Per
+`main` (`8088c7fa736e2cffb98214be139acda637cef84f`); CP5/CP6 scope was folded into CP4 (see §12). Per
 checkpoint report: commit hash,
 exact commands, host + QEMU tests, QEMU guest log excerpt, binary sizes and
 SHA-256s, `elf_check.py` result, guest RSS vs 25 MB binary / 80 MB RSS
@@ -773,7 +773,7 @@ items.
 **Implementation note (post-CP4):** CP3 landed login/session restore; CP4
 delivered minimal sync parse/persist, spec-correct SAS, explicit-only trust
 and guest-log secrecy. The remaining CP5/CP6 scope was folded into CP4;
-Stage 2 ends at CP4 (`main` `a9e9a5f`).
+Stage 2 ends at CP4 (`main` `8088c7fa736e2cffb98214be139acda637cef84f`).
 
 ## 8. Does any step need a VioletOS change?
 
@@ -946,8 +946,7 @@ implementation are summarized in §10–§12 and `docs/test-homeserver-validatio
 
 ## 12. Checkpoint 3–4 implementation status and closeout (Stage 2 complete)
 
-Landed on `main`: **`a9e9a5f`** (pushed). The 4 CP4 commits are `27661f4`,
-`83a4a18`, `acae860`, `58bae55`; CP3 is `38aafa1`.
+Landed on `main`: **`8088c7fa736e2cffb98214be139acda637cef84f`** (pushed). The CP4 and CP3 commits are pre-rewrite commits, no longer available.
 
 - **CP3 — login and encrypted session restore:** password/token login through
   `indigo-net` over capability-scoped IPC against the local throwaway test

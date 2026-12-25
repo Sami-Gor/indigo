@@ -44,7 +44,7 @@ use indigo_ui::input::{
 };
 use indigo_ui::render::{frame_hash, render};
 use indigo_ui::theme::Theme;
-use indigo_ui::view::{Line, LineKind, Status, ViewModel};
+use indigo_view_model::{Line, LineKind, Status, ViewModel};
 use ruma::{OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId};
 use sha2::{Digest, Sha256};
 
