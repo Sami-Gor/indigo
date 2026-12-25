@@ -3,12 +3,14 @@ name: Stage 3 E2E
 # End-to-end emulator journey enforced on push / pull request:
 #   build the pinned VioletOS AArch64 QEMU image + Stage 3 E2E Indigo apps,
 #   start the local throwaway TLS 1.3 test homeserver (Synapse in Docker),
-#   run tools/run_stage3_e2e.py --headless (P1..P7), and upload the JSON,
+#   run tools/run_stage3_e2e.py --headless (P1..P7), then build/package the
+#   live-IPC image (stage3-live-apps manifests, indigo-ui as its own process)
+#   and run tools/run_live_ipc_e2e.py --headless (L1..L5); upload the JSON,
 #   markdown, screenshots and guest logs as evidence.
 #
 # Scope: emulator journey only. Full Gate 3C (handset touch/display/frame
-# budget) and Gate 3D (Wi-Fi/WPA3, radio, battery, USB Diagnostics) remain
-# OPEN; the existing ARM64 CI workflow is unchanged.
+# budget), Gate 3D (Wi-Fi/WPA3, radio, battery, USB Diagnostics) and hardware
+# validation remain OPEN; the existing ARM64 CI workflow is unchanged.
 on:
   push:
   pull_request:
@@ -147,6 +149,25 @@ jobs:
             --screenshots screenshots \
             --logs-dir logs
 
+      - name: Build live-IPC UI/core apps
+        env:
+          VIOLETOS_DIR: ${{ runner.temp }}/violetos
+        run: bash scripts/build-stage3-live-ipc-aarch64.sh
+
+      - name: Package live-IPC apps into the VioletOS image
+        env:
+          VIOLETOS_DIR: ${{ runner.temp }}/violetos
+        run: bash scripts/package-stage3-live-ipc-aarch64.sh
+
+      - name: Run live-IPC two-process journey (headless emulator)
+        run: |
+          python3 tools/run_live_ipc_e2e.py \
+            --image "$RUNNER_TEMP/violetos/build/sel4/qemu-aarch64" \
+            --headless --no-build \
+            --json live-ipc-e2e.json \
+            --md live-ipc-e2e.md \
+            --logs-dir logs-live-ipc
+
       - name: Upload Stage 3 E2E evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -155,8 +176,11 @@ jobs:
           path: |
             stage3-e2e.json
             stage3-e2e.md
+            live-ipc-e2e.json
+            live-ipc-e2e.md
             screenshots/
             logs/
+            logs-live-ipc/
           if-no-files-found: warn
 
       - name: Stop test homeserver

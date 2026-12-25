@@ -10,6 +10,12 @@ autobins = false
 name = "indigo-core"
 path = "src/bin/indigo-core.rs"
 
+# Test-only two-process QEMU proof server (feature-gated; not a release bin).
+[[bin]]
+name = "indigo-core-live"
+path = "src/bin/indigo-core-live.rs"
+required-features = ["live-ui-proof"]
+
 [dependencies]
 matrix-sdk-crypto = { version = "=0.21.0", default-features = false }
 matrix-sdk-sqlite = { path = "../vendor/matrix-sdk-sqlite", default-features = false, features = ["crypto-store", "bundled"] }
@@ -49,3 +55,8 @@ test-homeserver = []
 # Off by default; enabled only by tools/run_stage3_e2e.py and the Stage 3
 # E2E CI job; never enabled in release builds.
 e2e-proof = ["dep:indigo-ui"]
+# Test-only: live-IPC proof server for the two-process AArch64 QEMU journey
+# (indigo-core as its own process publishing ViewModels and validating
+# commands from the separate indigo-ui process). Off by default; no extra
+# dependencies and never enabled in release builds.
+live-ui-proof = ["rustix/net"]

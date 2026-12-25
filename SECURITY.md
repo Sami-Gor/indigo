@@ -93,12 +93,15 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 - `indigo-ui` connects to `/dev/violet/ipc/connect/indigo-core`; `indigo-core`
   owns `/dev/violet/ipc/listen/indigo-core`. The mutual boot-image grants are
-  staged in `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect
+  in `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect
   indigo-net`, `ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
-  (`caps:` empty, `ipc: connect indigo-core`). Existing Stage 1/CP/Stage 3 E2E
-  and 3C fixture image manifests are unchanged so those images (which do not
-  package both peers) still build; the separate-app live UI image is not yet
-  packaged. `indigo-ui` requests **no capabilities** (`caps:` empty), has no
+  (`caps:` empty, `ipc: connect indigo-core`). The live-IPC QEMU image
+  (`scripts/build-stage3-live-ipc-aarch64.sh` +
+  `scripts/package-stage3-live-ipc-aarch64.sh`) packages those manifests with
+  `indigo-core-live` as `/apps/indigo-core` and `indigo-ui-live` as
+  `/apps/indigo-ui`; existing Stage 1/CP/Stage 3 E2E and 3C fixture image
+  manifests are unchanged so those images remain valid.
+  `indigo-ui` requests **no capabilities** (`caps:` empty), has no
   `Cap::Net`, no `/data` access and no key or token access; its only
   dependencies are `indigo-view-model`, `libc` (display/input ABI) and the
   existing workspace-pinned `zeroize` crate for `Zeroizing` command buffers.
@@ -139,10 +142,21 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   limits below.
 - **Verification status:** the live UI IPC modules (`indigo-core/src/ui_ipc.rs`,
   `indigo-ui/src/ipc.rs`) and their bounds/fail-closed/backpressure/redaction/
-  capability tests are host-tested only so far. The separate-process
-  `indigo-ui` + `indigo-core` QEMU journey and all handset/hardware checks
-  remain unverified; QEMU Stage 3 emulator evidence still uses the combined
-  app and fixture UI hooks. Emulator-only and handset gates remain open.
+  capability tests are host-tested. They are now also exercised end-to-end as
+  **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, with
+  distinct runtime PIDs) in the AArch64 QEMU emulator journey
+  `tools/run_live_ipc_e2e.py` (phases L1..L5, run by
+  `.github/workflows/stage3-e2e.yml`). The journey asserts serial-log markers
+  for core start/listening, peer identity acceptance, initial ViewModel
+  publication, separate-process UI receipt/rendering, typed `SendMessage` +
+  correlated ACK, fail-closed rejection of an oversized UI frame (`E_FRAME_TOO_LARGE`,
+  server closed, no state change), clean exits and no command/identifier/secret
+  leakage in the guest log. **Still emulator-only / unverified on hardware:**
+  all handset/hardware behavior (touch/display/frame budget, secure boot and
+  hardware entropy, Wi-Fi/radio, battery, USB Diagnostics, Fogona/Moto G Pure
+  handset gates) remains unverified; the Gate 3C fixture app and combined
+  Stage 3 E2E app still use fixture/combined emulator evidence, and full 3C/3D
+  remain open. No hardware validation is claimed.
 
 ### Session rollback protection
 

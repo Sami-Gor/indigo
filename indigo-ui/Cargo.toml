@@ -13,3 +13,16 @@ zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 [[bin]]
 name = "indigo-ui"
 path = "src/bin/indigo-ui.rs"
+
+# Test-only live-IPC proof UI for the two-process AArch64 QEMU journey
+# (feature-gated; the default binary above keeps the 3C fixtures).
+[[bin]]
+name = "indigo-ui-live"
+path = "src/bin/indigo-ui-live.rs"
+required-features = ["live-ui-proof"]
+
+[features]
+default = []
+# Test-only: build the live-IPC proof UI binary and its hostile-frame probe.
+# No new dependencies and never enabled in release builds.
+live-ui-proof = []
