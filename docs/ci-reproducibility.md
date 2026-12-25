@@ -2,8 +2,9 @@
 
 This document records the Stage 1 build environment (Dockerfile and
 `scripts/ci/`), the reproducible cross-platform build wrapper, the macOS vs
-container Stage 1 binary comparison (now bit-identical), the `run_stage1.py`
-timing, and what the ARM64 CI workflow assumes. Measurements below were taken
+container Stage 1 binary comparison (now bit-identical), the Stage 1 runner
+timing (`cargo xtask stage1`, formerly `run_stage1.py`), and what the ARM64 CI
+workflow assumes. Measurements below were taken
 on 2026-12-22 at Indigo base commit (pre-rewrite commit, no longer available; worktree HEAD was also a pre-rewrite commit, no longer available on
 branch `ci-repro`) with the VioletOS reference checkout at
 `23da419e3160384100f50df33b4c36ab7ba1661a`. Stage 1 sources are unchanged from
@@ -303,12 +304,13 @@ Clean rebuilds on the same macOS host matched each other, confirming the
 differences were cross-platform toolchain/input differences, not host
 nondeterminism.
 
-## `run_stage1.py` timing
+## Stage 1 runner timing (`cargo xtask stage1`)
 
 The checked-in prebuilt image in the other worktree
 (`$HOME/violetos-indigo-base/build/sel4/qemu-aarch64`) contains older
 Stage 1 binaries (`indigo-core` 365,544 bytes, `indigo-net` 1,059,104 bytes) and
-fails `run_stage1.py`'s required output lines (e.g. missing `tcp6_errno=13`), so
+fails the Stage 1 runner's required output lines (`cargo xtask stage1`;
+e.g. missing `tcp6_errno=13`), so
 it was **not** used for the final timing. Instead, a throwaway copy
 `build/timing-violetos/` (ignored) was made from the clean VioletOS reference
 checkout at `23da419…`, the test patch
@@ -326,12 +328,12 @@ Both hosts ran the same command against the same image:
 ```sh
 # macOS (default acceleration: VIOLET_EMULATOR_ACCEL unset -> TCG)
 cd $HOME/indigo-agent-f
-VIOLETOS_DIR="$PWD/build/timing-violetos" python3 run_stage1.py
+VIOLETOS_DIR="$PWD/build/timing-violetos" cargo xtask stage1
 
 # Container (same image bind-mounted; no /dev/kvm -> TCG)
 docker run --rm -v "$PWD/build/timing-violetos:/violetos" \
   indigo-build-env:1.98.1 \
-  bash -lc 'time env VIOLETOS_DIR=/violetos python3 run_stage1.py'
+  bash -lc 'time env VIOLETOS_DIR=/violetos cargo xtask stage1'
 ```
 
 | Host | QEMU | Run 1 | Run 2 | Run 3 | Result |
@@ -477,8 +479,9 @@ Validated locally on macOS arm64:
   Docker Desktop's Linux VM on macOS arm64). The Dockerfile's LLVM tarball
   download depends on the GitHub release URL staying available (content is
   SHA-256 pinned).
-- `run_stage1.py` timings with the new Stage 1 binaries (F1 timings carried
-  over), and HVF-accelerated QEMU timing on macOS (`VIOLET_EMULATOR_ACCEL` was
+- `cargo xtask stage1` (formerly `run_stage1.py`) timings with the new Stage 1
+  binaries (F1 timings carried over), and HVF-accelerated QEMU timing on macOS
+  (`VIOLET_EMULATOR_ACCEL` was
   unset, so both timings are TCG).
 
 ## Reproducing the checks

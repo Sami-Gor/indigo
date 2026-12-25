@@ -54,7 +54,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 # Toolchain for the Indigo build:
 #   - build-essential, ca-certificates, curl, git, xz-utils: Cargo/rustup/pin
 #     fetch + unpacking the pinned LLVM tarball.
-#   - python3/python3-venv: only needed when running run_stage1.py / tests.
+#   - python3/python3-venv: only needed for the VioletOS QEMU harness behind
+#     cargo xtask probe/stage1/stage2-cp* / tests.
 #   - qemu-system-arm: guest QEMU test runs.
 # The C compiler/archiver are the pinned upstream LLVM 18.1.8 binaries below,
 # not Ubuntu's clang-18 (18.1.3), so macOS and the container use one version.

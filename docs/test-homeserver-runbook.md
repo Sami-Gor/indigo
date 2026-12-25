@@ -75,8 +75,9 @@ The relevant code is read-only reference in the pinned VioletOS checkout
 ### `VIOLET_NET_HOSTS` and the stand-in mapping
 
 `tools/net_relay.py`'s `Relay` reads `VIOLET_NET_HOSTS` as a JSON object at
-construction time (when `tools/run.py` starts `NetRelay(ram)`; `run_stage1.py`
-uses `run.main`, so setting the variable in its environment is enough):
+construction time (when `tools/run.py` starts `NetRelay(ram)`; `cargo xtask
+stage1` — like the original `run_stage1.py` — uses `run.main`, so setting the
+variable in its environment is enough):
 
 ```json
 {"indigo-hs.test": "127.0.0.1:8448"}
@@ -296,13 +297,14 @@ VIOLETOS_DIR=$HOME/violetos-indigo-base \
 VIOLETOS_DIR=$HOME/violetos-indigo-base \
 VIOLET_NET_HOSTS="$(cat build/tmp/test-homeserver/mapping.json)" \
 VIOLET_EMULATOR_ACCEL=tcg \
-  ./run_stage1.py
+  cargo xtask stage1
 ```
 
 Notes:
 
-- `run_stage1.py` itself is unchanged and still exercises the hardcoded
-  `matrix.org` Stage 1 proof; with the mapping above and a local homeserver,
+- The Stage 1 runner (`cargo xtask stage1`, ported from `run_stage1.py`) still
+  exercises the hardcoded `matrix.org` Stage 1 proof; with the mapping above and
+  a local homeserver,
   Stage 1's `indigo-net` TLS check would fail certificate validation (see TLS
   caveats above). The mapping and image trust-store path are what any
   non-hardcoded Matrix client app in the guest needs:
@@ -364,7 +366,8 @@ Keep the VPS throwaway and bounded:
 - Conduit/conduwuit was not installed or validated against a real server.
 - The venv `TEST_HOMESERVER_INSTALL=1` path was not run (Docker was used).
 - Stage 2 `indigo-core`/`indigo-net` (with the `test-homeserver` feature) are
-  now built and run in the guest by the CP3/CP4 harnesses (`run_stage2_cp3.py`,
+  now built and run in the guest by the CP3/CP4 harnesses (`cargo xtask
+  stage2-cp3`, `cargo xtask stage2-cp4`, ported from `run_stage2_cp3.py` and
   `run_stage2_cp4.py`); the standalone guest probe above was the earlier
   proof. Stage 1 `indigo-net`'s embedded `webpki-roots` limitation remains
   true for Stage 1 builds; Stage 2 `test-homeserver` builds trust the local CA

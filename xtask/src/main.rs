@@ -1,5 +1,7 @@
-//! Repository task runner: `cargo xtask build|package <stage>` and
-//! `cargo xtask homeserver stop`.
+//! Repository task runner: `cargo xtask build|package <stage>`,
+//! `cargo xtask <probe|stage1|stage2-cp1..cp4> [image-dir]` (QEMU guest
+//! runners, legacy alias `cargo xtask run <kind> [image-dir]`) and
+//! `cargo xtask homeserver ...`.
 //!
 //! `build` reproduces scripts/build-*-aarch64.sh: the same relro_seal.rs
 //! compilation, the same NDK clang / llvm-ar / rust-lld environment and
@@ -17,19 +19,20 @@ mod check;
 mod cp3;
 mod cp4;
 mod homeserver;
-mod tlshttp;
-mod tlsproxy;
 mod package;
 mod prepare;
 mod probe;
 mod register;
 mod runner;
+mod stage_scripts;
 mod start;
 mod testconfig;
+mod tlshttp;
+mod tlsproxy;
 
 const TARGET: &str = "aarch64-unknown-linux-musl";
 
-const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4>\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver start [options]";
+const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4>\n       cargo xtask <probe|stage1|stage2-cp1|stage2-cp2|stage2-cp3|stage2-cp4> [image-dir]\n       cargo xtask run <probe|stage1|cp1|cp2|cp3|cp4> [image-dir]\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver start [options]";
 
 /// Per-stage differences between the six scripts/build-*-aarch64.sh.
 struct Stage {
@@ -203,7 +206,12 @@ fn build(stage: &Stage) {
             .args(["-C", "opt-level=2", "-C", "panic=abort"])
             .args(["-C", "relocation-model=pic", "-C", "codegen-units=1"])
             .args(["--target", TARGET])
-            .args(["-C", "target-cpu=cortex-a53", "-C", "target-feature=-outline-atomics"])
+            .args([
+                "-C",
+                "target-cpu=cortex-a53",
+                "-C",
+                "target-feature=-outline-atomics",
+            ])
             .arg(violet.join("tools/relro_seal.rs"))
             .arg("-o")
             .arg(&seal),
@@ -217,7 +225,8 @@ fn build(stage: &Stage) {
             "--target=aarch64-linux-musl --sysroot={musl} -isystem {musl}/include -march=armv8-a -mcpu=cortex-a53 -mno-outline-atomics"
         )
     } else {
-        "--target=aarch64-linux-musl -march=armv8-a -mcpu=cortex-a53 -mno-outline-atomics".to_string()
+        "--target=aarch64-linux-musl -march=armv8-a -mcpu=cortex-a53 -mno-outline-atomics"
+            .to_string()
     };
 
     let crt_s = crt.to_string_lossy();
@@ -248,21 +257,37 @@ fn build(stage: &Stage) {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.first().map(|s| s.as_str()) == Some("run") {
-        runner::run(&args[1..]);
+    if let Some(first) = args.first() {
+        if runner::is_command(first) {
+            runner::run_cli(&args);
+        }
     }
     match args.as_slice() {
         [cmd, stage] if cmd == "package" => package::package(stage),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "stop" => homeserver::homeserver_stop(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "tls-proxy" => tlsproxy::tls_proxy(rest),
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "stop" => {
+            homeserver::homeserver_stop(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "tls-proxy" => {
+            tlsproxy::tls_proxy(rest)
+        }
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "check" => check::check(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "register" => register::register(rest),
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "register" => {
+            register::register(rest)
+        }
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "prepare" => prepare::prepare(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "start" => start::homeserver_start(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "test-config" => testconfig::test_config(rest),
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "start" => {
+            start::homeserver_start(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "test-config" => {
+            testconfig::test_config(rest)
+        }
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "probe" => probe::probe(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "cp3-protocol" => cp3::cp3_protocol(rest),
-        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "cp4-verify" => cp4::cp4_verify(rest),
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "cp3-protocol" => {
+            cp3::cp3_protocol(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "cp4-verify" => {
+            cp4::cp4_verify(rest)
+        }
         [cmd, stage] if cmd == "build" => match STAGES.iter().find(|s| s.name == stage) {
             Some(s) => build(s),
             None => {
