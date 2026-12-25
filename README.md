@@ -28,7 +28,7 @@ residual limits.
 |---|---|---|---|
 | `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` only; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app) |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing memory |
-| `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; gets a sanitized `ViewModel` (core accessor `indigo_core::view::view_model`). 3C layout/input verified on the emulator; full handset sign-off pending |
+| `indigo-ui` | ui | none | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`; renders deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented (shared sanitized `ViewModel` type and read-only core accessor `indigo_core::view::view_model` exist). 3C layout/input verified on the emulator; full handset sign-off pending |
 
 The two apps talk over `/dev/violet/ipc/connect/indigo-net` ↔
 `/dev/violet/ipc/listen/indigo-net` with protocol v3: 20-byte header carrying
@@ -60,7 +60,8 @@ dependency at all.
 - Stage progression is held at **host-side Stage 3**: jittered sync backoff,
   encrypted capped outbound queue, stable transaction ids with retry
   classification and privacy defaults in `indigo-core`. The minimal
-  `indigo-ui` framebuffer view now covers Gate 3C layout/input on the
+  `indigo-ui` framebuffer view is fixture-driven (live IPC wiring to
+  `indigo-core` not yet implemented) and now covers Gate 3C layout/input on the
   emulator; Stage 3 device execution and full handset sign-off remain open.
 
 ### Verified Baseline vs. Open Gates
@@ -70,7 +71,8 @@ dependency at all.
 - Verification is still **QEMU AArch64 only** so far; there is no device
   execution.
 - **Open gates (not closed):** **3C layout/input verified on emulator**
-  (minimal `indigo-ui` view; evidence in
+  (minimal `indigo-ui` fixture-driven view; live IPC wiring to `indigo-core`
+  not yet implemented; evidence in
   [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md));
   **full 3C (handset touch/display/frame budget) pending**, **3D handset
   pending**, Stage 3 device execution, and the Fogona (Moto G Play 2024) and
@@ -123,11 +125,12 @@ dependency at all.
 - **Stage 3 — merged, host-side (device execution still open):** jittered
   sync backoff, encrypted capped outbound queue, stable transaction ids with
   retry classification and privacy defaults in `indigo-core`; host-side only,
-  not yet run on a device. Minimal `indigo-ui` framebuffer view landed for
-  Gate 3C **layout/input verified on emulator** (3C-01..05, host-rendered
-  frame hashes matched, screenshots in `output/stage3-3c/`); **full 3C
-  (handset touch/display/frame budget) pending. 3D: handset pending. Not
-  closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
+  not yet run on a device. Landed a minimal `indigo-ui` framebuffer view
+  (fixture-driven; live IPC wiring to `indigo-core` not yet implemented) for
+  Gate 3C **layout/input verified on emulator** (3C-01..05, fixture view
+  models, host-rendered frame hashes matched, screenshots in
+  `output/stage3-3c/`); **full 3C (handset touch/display/frame budget)
+  pending. 3D: handset pending. Not closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
   first boot -> session create -> TLS 1.3 message round-trip -> lock/unlock
   -> reboot/resume -> stanza persistence -> clean shutdown) is **PASS
   (emulator journey)** with evidence in `output/stage3-e2e.json` /
@@ -138,9 +141,10 @@ dependency at all.
 
 All verification is QEMU AArch64 only so far. Stage 3 device execution
 remains open. **3C: layout/input verified on emulator (indigo-ui minimal
-view); full 3C (handset touch/display/frame budget) pending. 3D: handset
-pending. Not closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset
-gates remain **OPEN** — handset verification is requested in
+fixture-driven view; live IPC wiring to indigo-core not yet implemented); full
+3C (handset touch/display/frame budget) pending. 3D: handset pending. Not
+closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
+**OPEN** — handset verification is requested in
 [#6](https://github.com/Sami-Gor/indigo/issues/6).
 
 ## Toolchain

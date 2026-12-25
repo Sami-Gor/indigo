@@ -4,6 +4,8 @@ Status: **M1–M3 implemented for the emulator layout/input milestone.**
 3C-01..05 are recorded as **PASS (emulator, layout/input)** in
 [`output/stage3-emulator-results.md`](../../output/stage3-emulator-results.md)
 with reproducible evidence and screenshots under `output/stage3-3c/`.
+The emulator renders deterministic fixture view models; live IPC wiring from
+`indigo-core` to `indigo-ui` is not yet implemented.
 **Full Gate 3C remains OPEN pending handset touch/display/frame-budget
 sign-off, and Gate 3D remains OPEN pending a handset.** Emulator evidence
 alone does not close either gate.
@@ -56,9 +58,11 @@ pub struct ViewModel {
 pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing | System
 ```
 
-- `ViewModel::to_json_bytes` / `from_json_bytes` are the IPC message body;
-  the serialized bytes travel over the unchanged protocol v3 framing
-  (`protocol.rs` stays byte-identical in `indigo-core` and `indigo-net`).
+- `ViewModel::to_json_bytes` / `from_json_bytes` are the IPC message body
+  defined for future wiring (not yet wired); the serialized bytes travel over
+  the unchanged protocol v3 framing (`protocol.rs` stays byte-identical in
+  `indigo-core` and `indigo-net`). The app currently renders deterministic
+  fixture view models.
 - **Single read-only core accessor:** `indigo_core::view::view_model(machine,
   queue, backoff) -> ViewModel` derives a bounded, sanitized snapshot from
   existing core state — identity presence booleans, outbound queue length, and
@@ -140,11 +144,11 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
 
   | ID | Emulator result | Key evidence |
   | --- | --- | --- |
-  | 3C-01 | PASS | scanout rows 0..31 `band_hits=0`, first Indigo row y=72; frame `band_zero=true`; top hold 1.25 s → Home |
-  | 3C-02 | PASS | 20 ms double-tap SEND → one send (`sends=1 sent_count=1`, debounce ignored second tap at dt≈8 ms) |
-  | 3C-03 | PASS | focus lost/gained around screen off/on: `draft_intact=true`, identical frame hash before/after |
-  | 3C-04 | PASS | 10k fixture and mixed Arabic/CJK/emoji/ZWJ fixture hashes match host renderer; no layout break |
-  | 3C-05 | PASS | long draft 121 chars focused: caret at y=1388 < keyboard top 1420 |
+  | 3C-01 | PASS | fixture view models; scanout rows 0..31 `band_hits=0`, first Indigo row y=72; frame `band_zero=true`; top hold 1.25 s → Home; full handset sign-off pending |
+  | 3C-02 | PASS | fixture view models; 20 ms double-tap SEND → one send (`sends=1 sent_count=1`, debounce ignored second tap at dt≈8 ms); full handset sign-off pending |
+  | 3C-03 | PASS | fixture view models; focus lost/gained around screen off/on: `draft_intact=true`, identical frame hash before/after; full handset sign-off pending |
+  | 3C-04 | PASS | fixture view models; 10k fixture and mixed Arabic/CJK/emoji/ZWJ fixture hashes match host renderer; no layout break; full handset sign-off pending |
+  | 3C-05 | PASS | fixture view models; long draft 121 chars focused: caret at y=1388 < keyboard top 1420; full handset sign-off pending |
 
 ## Milestones
 

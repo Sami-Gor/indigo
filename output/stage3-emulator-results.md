@@ -41,9 +41,10 @@
 5. For Gate 3C layout/input, `tools/stage3_3c_ui_emulator.sh` built the
    minimal `indigo-ui` app (`aarch64-unknown-linux-musl`), packaged it as the
    Home-launched `indigo-ui` open app, booted the VioletOS AArch64 image with
-   a scripted viewer, checked guest frame hashes against the host renderer,
-   captured the real scanout screenshots in `output/stage3-3c/`, and recorded
-   the evidence block below.
+   a scripted viewer, rendered deterministic fixture view models (live IPC
+   wiring not implemented), checked guest frame hashes against the host
+   renderer, captured the real scanout screenshots in `output/stage3-3c/`,
+   and recorded the evidence block below.
 6. For the Stage 3 end-to-end journey, `tools/run_stage3_e2e.py` built the
    `e2e-proof` core + net apps and the Home image, booted the VioletOS AArch64
    image fresh (P1/P2/P3/P4), rebooted on the same disk (P5/P6), rebooted again
@@ -95,15 +96,15 @@ Stage 3 E2E guest logs: `build/e2e/logs/boot1-guest.log`,
 
 ## Gate 3C — Layout Only: Compositor & UI Baseline (QEMU)
 
-`indigo-ui` now provides the minimal deterministic framebuffer view (bundled font, grapheme wrapping, status bar, transcript, input area and on-screen keypad) and was run as a Home-launched open app on the VioletOS AArch64 emulator via `tools/stage3_3c_ui_emulator.sh`. 3C-01..05 pass at the emulator layout/input level (evidence below); **full Gate 3C remains open pending handset touch/display/frame-budget sign-off**.
+`indigo-ui` provides the minimal deterministic framebuffer view (bundled font, grapheme wrapping, status bar, transcript, input area and on-screen keypad), rendering deterministic fixture view models — live IPC wiring to `indigo-core` is not yet implemented — and was run as a Home-launched open app on the VioletOS AArch64 emulator via `tools/stage3_3c_ui_emulator.sh`. 3C-01..05 pass at the emulator layout/input level using fixture view models (evidence below); **full Gate 3C remains open pending handset touch/display/frame-budget sign-off**.
 
 | ID | Check | Result | Evidence / notes |
 | --- | --- | --- | --- |
-| 3C-01 | No Indigo pixels in top 32-row Violet System band | **PASS (emulator, layout/input)** | Scanout rows 0..31 have no Indigo theme pixels (`band_hits=0`, first Indigo row y=72); app frame band zero (`band_zero=true`, hard invariant rows 0..31); holding top edge 1.25 s returned Home. VioletOS Display's shipped band is 72 rows on this pin, so rows 32..71 are also Display-covered. Full handset display/touch sign-off pending. See 3C harness evidence below. |
-| 3C-02 | Basic touch targets / rapid double-tap SEND | **PASS (emulator, layout/input)** | Rapid double-tap SEND (20 ms) produced exactly one message (`sends=1 sent_count=1`, debounce_ignored=true). Full handset touch sign-off pending. See 3C harness evidence below. |
-| 3C-03 | Keyboard occlusion / lock-resume draft intact | **PASS (emulator, layout/input)** | Lock mid-typing / unlock preserved the draft (`draft_intact=true`, frame hash `42019693d9701d01` before and `42019693d9701d01` after); focused long draft kept caret above y=1420. Full handset display/touch sign-off pending. See 3C harness evidence below. |
-| 3C-04 | Text wrapping / 10k + Arabic, CJK, emoji, ZWJ strings | **PASS (emulator, layout/input)** | 10k-char and Arabic/CJK/emoji/ZWJ fixtures wrapped inside the content width; guest frame hashes matched the host renderer (`fd3f1e1bf93bd791`, `de3bbc8fb5d6e111`). Full handset display sign-off pending. See 3C harness evidence below. |
-| 3C-05 | Extreme strings (empty, 10k chars, RTL/emoji) / focused caret above keyboard | **PASS (emulator, layout/input)** | Empty transcript host test passes; 10k/RTL/emoji/ZWJ fixtures rendered without panic or layout break; focused input kept caret at y=1388 above keyboard top 1420. Full handset sign-off pending. See 3C harness evidence below. |
+| 3C-01 | No Indigo pixels in top 32-row Violet System band | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): scanout rows 0..31 have no Indigo theme pixels (`band_hits=0`, first Indigo row y=72); app frame band zero (`band_zero=true`, hard invariant rows 0..31); holding top edge 1.25 s returned Home. VioletOS Display's shipped band is 72 rows on this pin, so rows 32..71 are also Display-covered. Full handset display/touch sign-off pending. See 3C harness evidence below. |
+| 3C-02 | Basic touch targets / rapid double-tap SEND | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): rapid double-tap SEND (20 ms) produced exactly one message (`sends=1 sent_count=1`, debounce_ignored=true). Full handset touch sign-off pending. See 3C harness evidence below. |
+| 3C-03 | Keyboard occlusion / lock-resume draft intact | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): lock mid-typing / unlock preserved the draft (`draft_intact=true`, frame hash `42019693d9701d01` before and `42019693d9701d01` after); focused long draft kept caret above y=1420. Full handset display/touch sign-off pending. See 3C harness evidence below. |
+| 3C-04 | Text wrapping / 10k + Arabic, CJK, emoji, ZWJ strings | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): 10k-char and Arabic/CJK/emoji/ZWJ fixtures wrapped inside the content width; guest frame hashes matched the host renderer (`fd3f1e1bf93bd791`, `de3bbc8fb5d6e111`). Full handset display sign-off pending. See 3C harness evidence below. |
+| 3C-05 | Extreme strings (empty, 10k chars, RTL/emoji) / focused caret above keyboard | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): empty transcript host test passes; 10k/RTL/emoji/ZWJ fixtures rendered without panic or layout break; focused input kept caret at y=1388 above keyboard top 1420. Full handset sign-off pending. See 3C harness evidence below. |
 
 Real touch/display/frame-budget sign-off for Gate 3C still requires a handset.
 
@@ -116,9 +117,10 @@ Real touch/display/frame-budget sign-off for Gate 3C still requires a handset.
 - **Gate 3E:** 3E-01 in-crate unit PASS, 3E-02, 3E-03, 3E-04, 3E-06 observed
   PASS; **3E-05 PASS (emulator memory-pressure harness)** — see 3E-05 harness evidence below.
 - **Gate 3C (layout/input):** 3C-01..05 **PASS (emulator, layout/input)** with
-  the minimal `indigo-ui` framebuffer view (fixture frame hashes matched host,
-  screenshots in `output/stage3-3c/`); **full 3C sign-off (handset touch,
-  display, frame budget) remains OPEN**.
+  the minimal `indigo-ui` framebuffer view rendering fixture view models
+  (live IPC wiring to `indigo-core` not yet implemented; fixture frame hashes
+  matched host, screenshots in `output/stage3-3c/`); **full 3C sign-off
+  (handset touch, display, frame budget) remains OPEN**.
 - **Stage 3 E2E (emulator journey):** **PASS** — complete journey
   boot -> session -> TLS 1.3 round-trip -> lock/unlock -> reboot -> stanza
   persistence -> clean shutdown (`output/stage3-e2e.json`).
@@ -137,10 +139,11 @@ display, frame budget) and Gate 3D remain openly pending (handset required).**
 - Scope: **emulator layout/input only**. Full Gate 3C (handset touch, display
   and frame-budget sign-off) and Gate 3D remain **OPEN**; emulator evidence
   does not close them.
-- App: `indigo-ui` minimal framebuffer view launched from Home on the VioletOS
-  AArch64 QEMU image; guest frame hashes matched the host renderer byte for
-  byte for all three deterministic fixtures (fixture 0 `714cd135d2d79bd1`, fixture 1
-  `fd3f1e1bf93bd791`, fixture 2 `de3bbc8fb5d6e111`).
+- App: `indigo-ui` minimal framebuffer view rendering deterministic fixture
+  view models (live IPC wiring to `indigo-core` not yet implemented), launched
+  from Home on the VioletOS AArch64 QEMU image; guest frame hashes matched the
+  host renderer byte for byte for all three deterministic fixtures (fixture 0
+  `714cd135d2d79bd1`, fixture 1 `fd3f1e1bf93bd791`, fixture 2 `de3bbc8fb5d6e111`).
 - Reserved band: Indigo's frame keeps rows 0..31 zero (`band_zero=true`) and
   its present rectangle starts at y=32. On this VioletOS pin (`262b9f2`),
   Display's shipped band height is 72 (`BAND_H=72`), so the scanout's first
@@ -153,11 +156,11 @@ display, frame budget) and Gate 3D remain openly pending (handset required).**
 
 | ID | Emulator check | Result | Evidence |
 | --- | --- | --- | --- |
-| 3C-01 | No Indigo pixels in top 32-row Violet System band | **PASS (emulator, layout/input)** | Scanout rows 0..31 have no Indigo theme pixels (`band_hits=0`, first Indigo row y=72); app frame band zero (`band_zero=true`, hard invariant rows 0..31); holding top edge 1.25 s returned Home. VioletOS Display's shipped band is 72 rows on this pin, so rows 32..71 are also Display-covered. Full handset display/touch sign-off pending. See 3C harness evidence below. |
-| 3C-02 | Basic touch targets / rapid double-tap SEND | **PASS (emulator, layout/input)** | Rapid double-tap SEND (20 ms) produced exactly one message (`sends=1 sent_count=1`, debounce_ignored=true). Full handset touch sign-off pending. See 3C harness evidence below. |
-| 3C-03 | Keyboard occlusion / lock-resume draft intact | **PASS (emulator, layout/input)** | Lock mid-typing / unlock preserved the draft (`draft_intact=true`, frame hash `42019693d9701d01` before and `42019693d9701d01` after); focused long draft kept caret above y=1420. Full handset display/touch sign-off pending. See 3C harness evidence below. |
-| 3C-04 | Text wrapping / 10k + Arabic, CJK, emoji, ZWJ strings | **PASS (emulator, layout/input)** | 10k-char and Arabic/CJK/emoji/ZWJ fixtures wrapped inside the content width; guest frame hashes matched the host renderer (`fd3f1e1bf93bd791`, `de3bbc8fb5d6e111`). Full handset display sign-off pending. See 3C harness evidence below. |
-| 3C-05 | Extreme strings (empty, 10k chars, RTL/emoji) / focused caret above keyboard | **PASS (emulator, layout/input)** | Empty transcript host test passes; 10k/RTL/emoji/ZWJ fixtures rendered without panic or layout break; focused input kept caret at y=1388 above keyboard top 1420. Full handset sign-off pending. See 3C harness evidence below. |
+| 3C-01 | No Indigo pixels in top 32-row Violet System band | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): scanout rows 0..31 have no Indigo theme pixels (`band_hits=0`, first Indigo row y=72); app frame band zero (`band_zero=true`, hard invariant rows 0..31); holding top edge 1.25 s returned Home. VioletOS Display's shipped band is 72 rows on this pin, so rows 32..71 are also Display-covered. Full handset display/touch sign-off pending. See 3C harness evidence below. |
+| 3C-02 | Basic touch targets / rapid double-tap SEND | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): rapid double-tap SEND (20 ms) produced exactly one message (`sends=1 sent_count=1`, debounce_ignored=true). Full handset touch sign-off pending. See 3C harness evidence below. |
+| 3C-03 | Keyboard occlusion / lock-resume draft intact | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): lock mid-typing / unlock preserved the draft (`draft_intact=true`, frame hash `42019693d9701d01` before and `42019693d9701d01` after); focused long draft kept caret above y=1420. Full handset display/touch sign-off pending. See 3C harness evidence below. |
+| 3C-04 | Text wrapping / 10k + Arabic, CJK, emoji, ZWJ strings | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): 10k-char and Arabic/CJK/emoji/ZWJ fixtures wrapped inside the content width; guest frame hashes matched the host renderer (`fd3f1e1bf93bd791`, `de3bbc8fb5d6e111`). Full handset display sign-off pending. See 3C harness evidence below. |
+| 3C-05 | Extreme strings (empty, 10k chars, RTL/emoji) / focused caret above keyboard | **PASS (emulator, layout/input)** | Fixture view models (live IPC wiring not implemented): empty transcript host test passes; 10k/RTL/emoji/ZWJ fixtures rendered without panic or layout break; focused input kept caret at y=1388 above keyboard top 1420. Full handset sign-off pending. See 3C harness evidence below. |
 
 Guest log: `build/3c-ui/guest.log` (generated by the harness). Host tests:
 `cargo test --locked -p indigo-ui` (10 tests: M1 band/determinism/wrap/scripts
