@@ -26,7 +26,7 @@ and residual limits.
 
 ## Demo
 
-[![Watch the Indigo Explanation video on Vimeo](https://vumbnail.com/1258045596.jpg)](https://vimeo.com/1258045596)
+[![Watch the Indigo Explanation video on Vimeo](docs/assets/demo-thumbnail.jpg)](https://vimeo.com/1258045596)
 
 ## Architecture
 
