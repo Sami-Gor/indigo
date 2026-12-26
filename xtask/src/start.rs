@@ -115,25 +115,6 @@ fn xtask_exe() -> PathBuf {
     })
 }
 
-fn dechunk(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let line = String::from_utf8_lossy(&b[i..i + j]);
-        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        let start = i + j + 2;
-        out.extend_from_slice(&b[start..(start + n).min(b.len())]);
-        i = start + n + 2;
-    }
-    out
-}
-
 /// GET http://127.0.0.1:<port>/_matrix/client/versions and accept status 200
 /// with a `"versions"` field in the body, as the old readiness probe did.
 fn http_ready(port: &str) -> bool {
@@ -156,27 +137,13 @@ fn http_ready(port: &str) -> bool {
     }
     let mut raw = Vec::new();
     let _ = stream.take(65536).read_to_end(&mut raw);
-    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Ok(parsed) = crate::tlshttp::parse_response(&raw, true) else {
         return false;
     };
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let status = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status != 200 {
+    if parsed.status != 200 {
         return false;
     }
-    let body = if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        dechunk(&raw[split + 4..])
-    } else {
-        raw[split + 4..].to_vec()
-    };
-    body.windows(10).any(|w| w == b"\"versions\"")
+    parsed.body.windows(10).any(|w| w == b"\"versions\"")
 }
 
 extern "C" {

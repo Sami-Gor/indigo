@@ -53,12 +53,19 @@ mod stage1 {
     }
 
     enum FetchError {
-        Blocked { target: String, resolved: Option<IpAddr>, reason: &'static str },
+        Blocked {
+            target: String,
+            resolved: Option<IpAddr>,
+            reason: &'static str,
+        },
         Dns(String),
         Connect(String),
         Tls(String),
         Http(String),
-        Redirect { status: u16, location: Option<String> },
+        Redirect {
+            status: u16,
+            location: Option<String>,
+        },
     }
 
     struct FetchOk {
@@ -69,7 +76,9 @@ mod stage1 {
     }
 
     pub fn main() -> ExitCode {
-        println!("indigo-net: stage=start arch=aarch64 capability_net=present ipc_listen={IPC_LISTEN}");
+        println!(
+            "indigo-net: stage=start arch=aarch64 capability_net=present ipc_listen={IPC_LISTEN}"
+        );
 
         // Egress guard self-test: private, loopback, link-local, CGNAT, multicast,
         // IPv6 local/mapped addresses are all blocked; public addresses are allowed.
@@ -78,9 +87,20 @@ mod stage1 {
         // `violetos-standin` feature enabled by the QEMU stage1 build script.
         let standin_allowed = egress::standin_allowed();
         let mut blocked_cases: Vec<&str> = vec![
-            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
-            "172.16.0.1", "192.168.1.1", "224.0.0.1", "255.255.255.255", "::1",
-            "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ];
         if !standin_allowed {
             // Default/release build must block RFC 2544 198.18.0.0/15.
@@ -113,8 +133,14 @@ mod stage1 {
         // before any TCP connect).
         for target in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "localhost"] {
             match fetch_https(target, "/_matrix/client/versions", 443) {
-                Err(FetchError::Blocked { target, resolved, reason }) => {
-                    let resolved = resolved.map(|ip| ip.to_string()).unwrap_or_else(|| "none".to_string());
+                Err(FetchError::Blocked {
+                    target,
+                    resolved,
+                    reason,
+                }) => {
+                    let resolved = resolved
+                        .map(|ip| ip.to_string())
+                        .unwrap_or_else(|| "none".to_string());
                     println!("indigo-net: egress_blocked target={target} resolved={resolved} reason={reason} connect_attempted=false");
                 }
                 Ok(_) => return fail(E_BLOCKED, &format!("egress guard allowed {target}")),
@@ -132,7 +158,11 @@ mod stage1 {
         println!("indigo-net: listening path={IPC_LISTEN} service=indigo-net");
         // Return to Home so the script can launch indigo-core; this app stays
         // listening in the background (socket_wakes keeps it alive).
-        if let Ok(mut sys) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") {
+        if let Ok(mut sys) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/violet/sys")
+        {
             let _ = sys.write_all(b"home\n");
         }
         let accepted = match accept_with(&listener, ACCEPT_FLAGS) {
@@ -161,13 +191,25 @@ mod stage1 {
         if !policy::is_allowed_proxy_path(&path) {
             return fail(E_FRAME, &format!("proxy path allow-list rejects {path}"));
         }
-        println!("indigo-net: ipc_request path={path} host={host} frame_bytes={} bounded=true", payload.len() + 4);
+        println!(
+            "indigo-net: ipc_request path={path} host={host} frame_bytes={} bounded=true",
+            payload.len() + 4
+        );
 
         let ok = match fetch_https(&host, &path, 443) {
             Ok(v) => v,
-            Err(FetchError::Blocked { target, resolved, reason }) => {
-                let resolved = resolved.map(|ip| ip.to_string()).unwrap_or_else(|| "none".to_string());
-                return fail(E_BLOCKED, &format!("egress_blocked target={target} resolved={resolved} reason={reason}"));
+            Err(FetchError::Blocked {
+                target,
+                resolved,
+                reason,
+            }) => {
+                let resolved = resolved
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "none".to_string());
+                return fail(
+                    E_BLOCKED,
+                    &format!("egress_blocked target={target} resolved={resolved} reason={reason}"),
+                );
             }
             Err(FetchError::Dns(e)) => return fail(E_DNS, &e),
             Err(FetchError::Connect(e)) => return fail(E_CONNECT, &e),
@@ -175,7 +217,10 @@ mod stage1 {
             Err(FetchError::Http(e)) => return fail(E_HTTP, &e),
             Err(FetchError::Redirect { status, location }) => {
                 let location = location.unwrap_or_else(|| "none".to_string());
-                return fail(E_REDIRECT, &format!("redirect refused status={status} location={location}"));
+                return fail(
+                    E_REDIRECT,
+                    &format!("redirect refused status={status} location={location}"),
+                );
             }
         };
         if ok.body.len() > MAX_RESPONSE_BODY {
@@ -211,7 +256,10 @@ mod stage1 {
                 return Ok(());
             }
             if out.len() >= max {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line exceeds bound"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line exceeds bound",
+                ));
             }
         }
     }
@@ -220,34 +268,49 @@ mod stage1 {
     /// and return the single pinned IP. Never re-resolves after validation: the
     /// caller connects only to the returned IpAddr (a literal SocketAddr).
     fn resolve_guarded(host: &str) -> Result<IpAddr, FetchError> {
-        egress::resolve_target(host, |h| dns_query_all(NAMESERVER, h, Instant::now() + DNS_TIMEOUT))
-            .map_err(|e| match e {
-                egress::ResolveError::InvalidHost => FetchError::Dns("invalid hostname".to_string()),
-                egress::ResolveError::Dns(m) => FetchError::Dns(m),
-                egress::ResolveError::Blocked { resolved, reason } => FetchError::Blocked {
-                    target: host.to_string(),
-                    resolved: Some(resolved),
-                    reason,
-                },
-            })
+        egress::resolve_target(host, |h| {
+            dns_query_all(NAMESERVER, h, Instant::now() + DNS_TIMEOUT)
+        })
+        .map_err(|e| match e {
+            egress::ResolveError::InvalidHost => FetchError::Dns("invalid hostname".to_string()),
+            egress::ResolveError::Dns(m) => FetchError::Dns(m),
+            egress::ResolveError::Blocked { resolved, reason } => FetchError::Blocked {
+                target: host.to_string(),
+                resolved: Some(resolved),
+                reason,
+            },
+        })
     }
 
     fn fetch_https(host: &str, path: &str, port: u16) -> Result<FetchOk, FetchError> {
         let ip = resolve_guarded(host)?;
         if let Some(reason) = block_reason(ip) {
-            return Err(FetchError::Blocked { target: host.to_string(), resolved: Some(ip), reason });
+            return Err(FetchError::Blocked {
+                target: host.to_string(),
+                resolved: Some(ip),
+                reason,
+            });
         }
         // Pin: connect only to the validated IP literal; host is never
         // re-resolved (TcpStream::connect_timeout takes SocketAddr, not &str).
         let addr = SocketAddr::new(ip, port);
         let mut tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|e| FetchError::Connect(format!("connect {addr} error={e}")))?;
-        let peer = tcp.peer_addr().map_err(|e| FetchError::Connect(format!("peer_addr error={e}")))?;
+        let peer = tcp
+            .peer_addr()
+            .map_err(|e| FetchError::Connect(format!("peer_addr error={e}")))?;
         if peer.ip() != ip {
-            return Err(FetchError::Connect(format!("peer {} does not match pinned {ip}", peer.ip())));
+            return Err(FetchError::Connect(format!(
+                "peer {} does not match pinned {ip}",
+                peer.ip()
+            )));
         }
         if let Some(reason) = block_reason(peer.ip()) {
-            return Err(FetchError::Blocked { target: host.to_string(), resolved: Some(peer.ip()), reason });
+            return Err(FetchError::Blocked {
+                target: host.to_string(),
+                resolved: Some(peer.ip()),
+                reason,
+            });
         }
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
@@ -271,7 +334,8 @@ mod stage1 {
             if Instant::now() >= tls_deadline {
                 return Err(FetchError::Tls("handshake deadline exceeded".to_string()));
             }
-            conn.complete_io(&mut tcp).map_err(|e| FetchError::Tls(format!("handshake IO: {e}")))?;
+            conn.complete_io(&mut tcp)
+                .map_err(|e| FetchError::Tls(format!("handshake IO: {e}")))?;
         }
         let version = conn.protocol_version();
         if version != Some(rustls::ProtocolVersion::TLSv1_3) {
@@ -287,34 +351,27 @@ mod stage1 {
             .map_err(|e| FetchError::Http(format!("request write: {e}")))?;
         let http_deadline = Instant::now() + HTTP_TIMEOUT;
         let _ = tls.sock.set_read_timeout(Some(HTTP_TIMEOUT));
-        let mut response = Zeroizing::new(Vec::new());
-        let mut buf = Zeroizing::new([0u8; 4096]);
-        loop {
-            if Instant::now() >= http_deadline {
-                return Err(FetchError::Http("response deadline exceeded".to_string()));
-            }
-            match tls.read(&mut buf[..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    response.extend_from_slice(&buf[..n]);
-                    if response.len() > MAX_HTTP_RESPONSE {
-                        return Err(FetchError::Http("response exceeds 128 KiB cap".to_string()));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(FetchError::Http(format!("response read: {e}"))),
-            }
-        }
-        // Bounded parse: any 3xx (redirect, e.g. 302 to 127.0.0.1 or
-        // 169.254.169.254) is refused and never followed or re-resolved.
-        let parsed = match http::parse_response(response.as_slice(), MAX_RESPONSE_BODY) {
+        // Strict read+parse: a TLS UnexpectedEof (no close_notify) is tracked
+        // and rejected for close-delimited bodies; Content-Length/chunked
+        // bodies must be complete and exact.
+        let parsed = match http::read_and_parse_response(
+            &mut tls,
+            MAX_HTTP_RESPONSE,
+            MAX_RESPONSE_BODY,
+            http_deadline,
+        ) {
             Ok(p) => p,
             Err(HttpError::Redirect { status, location }) => {
                 return Err(FetchError::Redirect { status, location });
             }
-            Err(e) => return Err(FetchError::Http(e.to_string())),
+            Err(e) => return Err(FetchError::Http(e.as_str().to_string())),
         };
-        Ok(FetchOk { status: parsed.status, body: parsed.body, tls_version, peer })
+        Ok(FetchOk {
+            status: parsed.status,
+            body: parsed.body,
+            tls_version,
+            peer,
+        })
     }
 
     /// Query one DNS record type (A or AAAA) against `server`; returns every
@@ -323,26 +380,41 @@ mod stage1 {
         server: Ipv4Addr,
         host: &str,
         qtype: u16,
-        id: u16,
         deadline: Instant,
     ) -> Result<Vec<IpAddr>, String> {
-        let q = dns::build_query(id, host, qtype)?;
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("dns bind: {e}"))?;
-        sock.send_to(&q, SocketAddr::new(IpAddr::V4(server), 53)).map_err(|e| format!("dns send: {e}"))?;
+        let (id, q) = dns::build_random_query(host, qtype).map_err(|e| e.as_str().to_string())?;
+        let resolver = SocketAddr::new(IpAddr::V4(server), 53);
+        let sock =
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| "dns_bind".to_string())?;
+        sock.send_to(&q, resolver)
+            .map_err(|_| "dns_send".to_string())?;
         let mut buf = [0u8; dns::MAX_RESPONSE];
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err("dns deadline exceeded".to_string());
+                return Err("dns_deadline".to_string());
             }
             let _ = sock.set_read_timeout(Some(deadline - now));
             match sock.recv_from(&mut buf) {
-                Ok((n, _)) => return dns::parse_response(&buf[..n], id),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    return Err("dns read timed out".to_string());
+                Ok((n, from)) => {
+                    match dns::parse_response_from(&buf[..n], from, resolver, id, &q) {
+                        Ok(answers) => return Ok(answers),
+                        // Ignore packets from unexpected senders; keep waiting for
+                        // the genuine resolver response until the deadline.
+                        Err(dns::DnsError::UnexpectedSource) => continue,
+                        Err(e) => return Err(e.as_str().to_string()),
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err("dns_timeout".to_string());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("dns recv: {e}")),
+                Err(_) => return Err("dns_recv".to_string()),
             }
         }
     }
@@ -350,12 +422,16 @@ mod stage1 {
     /// Query BOTH A and AAAA records and return all answers together, so the
     /// egress guard validates the complete answer set. Fails closed if either
     /// query fails; requires at least one answer overall.
-    fn dns_query_all(server: Ipv4Addr, host: &str, deadline: Instant) -> Result<Vec<IpAddr>, String> {
-        let mut out = dns_query_type(server, host, dns::TYPE_A, 0x4947, deadline)?;
-        let v6 = dns_query_type(server, host, dns::TYPE_AAAA, 0x4948, deadline)?;
+    fn dns_query_all(
+        server: Ipv4Addr,
+        host: &str,
+        deadline: Instant,
+    ) -> Result<Vec<IpAddr>, String> {
+        let mut out = dns_query_type(server, host, dns::TYPE_A, deadline)?;
+        let v6 = dns_query_type(server, host, dns::TYPE_AAAA, deadline)?;
         out.extend(v6);
         if out.is_empty() {
-            return Err("dns answer has no A/AAAA record".to_string());
+            return Err("dns_no_answers".to_string());
         }
         Ok(out)
     }
@@ -432,9 +508,20 @@ mod stage2_cp1 {
         // Egress guard self-test stays active in the Stage 2 build.
         let standin_allowed = egress::standin_allowed();
         let mut blocked_cases: Vec<&str> = vec![
-            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
-            "172.16.0.1", "192.168.1.1", "224.0.0.1", "255.255.255.255", "::1",
-            "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ];
         if !standin_allowed {
             blocked_cases.push("198.18.0.5");
@@ -463,7 +550,11 @@ mod stage2_cp1 {
             Err(_) => return fail(E_LISTEN, "open ipc listener failed"),
         };
         println!("indigo-net: listening path={IPC_LISTEN} service=indigo-net");
-        if let Ok(mut sys) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") {
+        if let Ok(mut sys) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/violet/sys")
+        {
             let _ = sys.write_all(b"home\n");
         }
         let accepted = match accept_with(&listener, ACCEPT_FLAGS) {
@@ -503,9 +594,20 @@ mod stage2_cp1 {
                             let sent = {
                                 let mut g = reader_writer.lock().unwrap_or_else(|e| e.into_inner());
                                 let (w, seq) = &mut *g;
-                                protocol::write_message(w, seq, protocol::MSG_PONG, msg.request_id, &[]).is_ok()
+                                protocol::write_message(
+                                    w,
+                                    seq,
+                                    protocol::MSG_PONG,
+                                    msg.request_id,
+                                    &[],
+                                )
+                                .is_ok()
                             };
-                            let ev = if sent { Inbound::Ping } else { Inbound::ReadFailed };
+                            let ev = if sent {
+                                Inbound::Ping
+                            } else {
+                                Inbound::ReadFailed
+                            };
                             if tx.send(ev).is_err() {
                                 return;
                             }
@@ -563,7 +665,8 @@ mod stage2_cp1 {
         let mut stop_seen = false;
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if pings == CORE_PING_COUNT && pongs == NET_PING_IDS.len() as u32 && ack_ok && stop_seen {
+            if pings == CORE_PING_COUNT && pongs == NET_PING_IDS.len() as u32 && ack_ok && stop_seen
+            {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -622,13 +725,20 @@ mod stage2_cp1 {
                 return Ok(());
             }
             if out.len() >= max {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line exceeds bound"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line exceeds bound",
+                ));
             }
         }
     }
 }
 
-#[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof")))]
+#[cfg(all(
+    not(feature = "stage1-proof"),
+    not(feature = "cp1-proof"),
+    not(feature = "cp3-proof")
+))]
 mod stage2_cp2_idle {
     //! Checkpoint 2 build: no network activity in Checkpoint 2. Only the
     //! egress-guard self-test runs; no socket is opened, no HTTP request is
@@ -640,9 +750,20 @@ mod stage2_cp2_idle {
 
     pub fn main() -> ExitCode {
         let mut cases: Vec<&str> = vec![
-            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
-            "172.16.0.1", "192.168.1.1", "224.0.0.1", "255.255.255.255", "::1",
-            "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ];
         let standin_allowed = egress::standin_allowed();
         if !standin_allowed {
@@ -671,7 +792,11 @@ mod stage2_cp2_idle {
     }
 }
 
-#[cfg(all(feature = "cp3-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+#[cfg(all(
+    feature = "cp3-proof",
+    not(feature = "stage1-proof"),
+    not(feature = "cp1-proof")
+))]
 mod stage2_cp3 {
     //! Stage 2 Checkpoint 3 net-worker: bounded HTTP_REQUEST proxy for the
     //! login + whoami (and device-key upload/query) endpoints used by
@@ -738,18 +863,23 @@ mod stage2_cp3 {
                 return Ok(());
             }
             if out.len() >= max {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line exceeds bound"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line exceeds bound",
+                ));
             }
         }
     }
 
     fn resolve_guarded(host: &str) -> Result<IpAddr, String> {
-        egress::resolve_target(host, |h| dns_query_all(NAMESERVER, h, Instant::now() + DNS_TIMEOUT))
-            .map_err(|e| match e {
-                egress::ResolveError::InvalidHost => "dns invalid host".to_string(),
-                egress::ResolveError::Dns(_) => "dns query failed".to_string(),
-                egress::ResolveError::Blocked { reason, .. } => format!("egress blocked ({reason})"),
-            })
+        egress::resolve_target(host, |h| {
+            dns_query_all(NAMESERVER, h, Instant::now() + DNS_TIMEOUT)
+        })
+        .map_err(|e| match e {
+            egress::ResolveError::InvalidHost => "dns invalid host".to_string(),
+            egress::ResolveError::Dns(_) => "dns query failed".to_string(),
+            egress::ResolveError::Blocked { reason, .. } => format!("egress blocked ({reason})"),
+        })
     }
 
     fn fetch_https(
@@ -767,7 +897,9 @@ mod stage2_cp3 {
         let addr = SocketAddr::new(ip, 443);
         let mut tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|e| (E_CONNECT, format!("connect error={e}")))?;
-        let peer = tcp.peer_addr().map_err(|e| (E_CONNECT, format!("peer_addr error={e}")))?;
+        let peer = tcp
+            .peer_addr()
+            .map_err(|e| (E_CONNECT, format!("peer_addr error={e}")))?;
         if peer.ip() != ip {
             return Err((E_CONNECT, "peer does not match pinned ip".to_string()));
         }
@@ -794,7 +926,8 @@ mod stage2_cp3 {
             if Instant::now() >= tls_deadline {
                 return Err((E_TLS, "handshake deadline exceeded".to_string()));
             }
-            conn.complete_io(&mut tcp).map_err(|e| (E_TLS, format!("handshake IO: {e}")))?;
+            conn.complete_io(&mut tcp)
+                .map_err(|e| (E_TLS, format!("handshake IO: {e}")))?;
         }
         let version = conn.protocol_version();
         if version != Some(rustls::ProtocolVersion::TLSv1_3) {
@@ -804,79 +937,90 @@ mod stage2_cp3 {
         let head = http::build_request_head(method, path, host, auth_grant, body.len())
             .map_err(|e| (E_HTTP, format!("request head: {e:?}")))?;
         tls.write_all(head.as_bytes())
-            .and_then(|_| if body.is_empty() { Ok(()) } else { tls.write_all(body) })
+            .and_then(|_| {
+                if body.is_empty() {
+                    Ok(())
+                } else {
+                    tls.write_all(body)
+                }
+            })
             .and_then(|_| tls.flush())
             .map_err(|e| (E_HTTP, format!("request write: {e}")))?;
         drop(head);
         let http_deadline = Instant::now() + HTTP_TIMEOUT;
         let _ = tls.sock.set_read_timeout(Some(HTTP_TIMEOUT));
-        let mut response = Zeroizing::new(Vec::new());
-        let mut buf = Zeroizing::new([0u8; 4096]);
-        loop {
-            if Instant::now() >= http_deadline {
-                return Err((E_HTTP, "response deadline exceeded".to_string()));
-            }
-            match tls.read(&mut buf[..]) {
-                Ok(0) => break,
-                Ok(n) => {
-                    response.extend_from_slice(&buf[..n]);
-                    if response.len() > MAX_HTTP_RESPONSE {
-                        return Err((E_HTTP, "response exceeds 128 KiB cap".to_string()));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // `Connection: close` peers (including the local Python TLS
-                // test proxy) may close TCP without a TLS close_notify. Treat
-                // that as EOF; the bounded response parser below still
-                // enforces Content-Length / chunked completeness.
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err((E_HTTP, format!("response read: {e}"))),
-            }
-        }
-        let parsed = match http::parse_response(response.as_slice(), MAX_RESPONSE_BODY) {
+        // Strict read+parse: TLS UnexpectedEof (missing close_notify) fails
+        // closed for close-delimited responses and never accepts a partial
+        // Content-Length/chunked body.
+        let parsed = match http::read_and_parse_response(
+            &mut tls,
+            MAX_HTTP_RESPONSE,
+            MAX_RESPONSE_BODY,
+            http_deadline,
+        ) {
             Ok(p) => p,
             Err(HttpError::Redirect { status, .. }) => {
                 return Err((E_HTTP, format!("redirect refused status={status}")));
             }
-            Err(e) => return Err((E_HTTP, format!("response parse: {e}"))),
+            Err(e) => return Err((E_HTTP, format!("response: {}", e.as_str()))),
         };
-        Ok(FetchOk { status: parsed.status, body: parsed.body })
+        Ok(FetchOk {
+            status: parsed.status,
+            body: parsed.body,
+        })
     }
 
     fn dns_query_type(
         server: Ipv4Addr,
         host: &str,
         qtype: u16,
-        id: u16,
         deadline: Instant,
     ) -> Result<Vec<IpAddr>, String> {
-        let q = dns::build_query(id, host, qtype)?;
-        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| format!("dns bind: {e}"))?;
-        sock.send_to(&q, SocketAddr::new(IpAddr::V4(server), 53)).map_err(|e| format!("dns send: {e}"))?;
+        let (id, q) = dns::build_random_query(host, qtype).map_err(|e| e.as_str().to_string())?;
+        let resolver = SocketAddr::new(IpAddr::V4(server), 53);
+        let sock =
+            UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|_| "dns_bind".to_string())?;
+        sock.send_to(&q, resolver)
+            .map_err(|_| "dns_send".to_string())?;
         let mut buf = [0u8; dns::MAX_RESPONSE];
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err("dns deadline exceeded".to_string());
+                return Err("dns_deadline".to_string());
             }
             let _ = sock.set_read_timeout(Some(deadline - now));
             match sock.recv_from(&mut buf) {
-                Ok((n, _)) => return dns::parse_response(&buf[..n], id),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    return Err("dns read timed out".to_string());
+                Ok((n, from)) => {
+                    match dns::parse_response_from(&buf[..n], from, resolver, id, &q) {
+                        Ok(answers) => return Ok(answers),
+                        Err(dns::DnsError::UnexpectedSource) => continue,
+                        Err(e) => return Err(e.as_str().to_string()),
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err("dns_timeout".to_string());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(format!("dns recv: {e}")),
+                Err(_) => return Err("dns_recv".to_string()),
             }
         }
     }
 
-    fn dns_query_all(server: Ipv4Addr, host: &str, deadline: Instant) -> Result<Vec<IpAddr>, String> {
-        let mut out = dns_query_type(server, host, dns::TYPE_A, 0x4947, deadline)?;
-        let v6 = dns_query_type(server, host, dns::TYPE_AAAA, 0x4948, deadline)?;
+    fn dns_query_all(
+        server: Ipv4Addr,
+        host: &str,
+        deadline: Instant,
+    ) -> Result<Vec<IpAddr>, String> {
+        let mut out = dns_query_type(server, host, dns::TYPE_A, deadline)?;
+        let v6 = dns_query_type(server, host, dns::TYPE_AAAA, deadline)?;
         out.extend(v6);
         if out.is_empty() {
-            return Err("dns answer has no A/AAAA record".to_string());
+            return Err("dns_no_answers".to_string());
         }
         Ok(out)
     }
@@ -893,9 +1037,20 @@ mod stage2_cp3 {
         // Egress guard self-test stays active in the CP3 build.
         let standin_allowed = egress::standin_allowed();
         let mut blocked_cases: Vec<&str> = vec![
-            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.169.254",
-            "172.16.0.1", "192.168.1.1", "224.0.0.1", "255.255.255.255", "::1",
-            "fc00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.168.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ];
         if !standin_allowed {
             blocked_cases.push("198.18.0.5");
@@ -957,7 +1112,11 @@ mod stage2_cp3 {
             Err(_) => return fail(E_LISTEN, "open ipc listener failed"),
         };
         println!("indigo-net: listening path={IPC_LISTEN} service=indigo-net");
-        if let Ok(mut sys) = OpenOptions::new().read(true).write(true).open("/dev/violet/sys") {
+        if let Ok(mut sys) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/violet/sys")
+        {
             let _ = sys.write_all(b"home\n");
         }
         let accepted = match accept_with(&listener, ACCEPT_FLAGS) {
@@ -1003,7 +1162,11 @@ mod stage2_cp3 {
                             && policy::is_allowed_cp4_sync_target(parsed.method, &parsed.path))
                         || (cfg!(feature = "e2e-proof")
                             && cfg.room_id.as_deref().is_some_and(|room| {
-                                policy::is_allowed_e2e_send_target(parsed.method, &parsed.path, room)
+                                policy::is_allowed_e2e_send_target(
+                                    parsed.method,
+                                    &parsed.path,
+                                    room,
+                                )
                             }));
                     if !allowed {
                         return fail(E_FRAME, "cp3/cp4 path allow-list rejected");
@@ -1014,8 +1177,11 @@ mod stage2_cp3 {
                         protocol::METHOD_PUT => "PUT",
                         _ => return fail(E_FRAME, "HTTP_REQUEST method"),
                     };
-                    let auth_opt: Option<&[u8]> =
-                        if parsed.auth.is_empty() { None } else { Some(parsed.auth.as_slice()) };
+                    let auth_opt: Option<&[u8]> = if parsed.auth.is_empty() {
+                        None
+                    } else {
+                        Some(parsed.auth.as_slice())
+                    };
                     match fetch_https(
                         &cfg.hostname,
                         &roots,
@@ -1061,7 +1227,10 @@ mod stage2_cp3 {
                         Err((code, detail)) => {
                             // `parsed` (Zeroizing auth/payload) drops and wipes
                             // on this early return.
-                            println!("indigo-net: http_request_failed path={} code={} detail={}", parsed.path, code, detail);
+                            println!(
+                                "indigo-net: http_request_failed path={} code={} detail={}",
+                                parsed.path, code, detail
+                            );
                             return fail(code, &detail);
                         }
                     }
@@ -1071,7 +1240,13 @@ mod stage2_cp3 {
                     break;
                 }
                 protocol::MSG_PING => {
-                    let _ = protocol::write_message(&mut writer, &mut tx_seq, protocol::MSG_PONG, msg.request_id, &[]);
+                    let _ = protocol::write_message(
+                        &mut writer,
+                        &mut tx_seq,
+                        protocol::MSG_PONG,
+                        msg.request_id,
+                        &[],
+                    );
                 }
                 _ => return fail(E_FRAME, "unexpected message type"),
             }
@@ -1090,11 +1265,19 @@ fn main() -> std::process::ExitCode {
     {
         return stage2_cp1::main();
     }
-    #[cfg(all(feature = "cp3-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+    #[cfg(all(
+        feature = "cp3-proof",
+        not(feature = "stage1-proof"),
+        not(feature = "cp1-proof")
+    ))]
     {
         return stage2_cp3::main();
     }
-    #[cfg(all(not(feature = "stage1-proof"), not(feature = "cp1-proof"), not(feature = "cp3-proof")))]
+    #[cfg(all(
+        not(feature = "stage1-proof"),
+        not(feature = "cp1-proof"),
+        not(feature = "cp3-proof")
+    ))]
     {
         stage2_cp2_idle::main()
     }

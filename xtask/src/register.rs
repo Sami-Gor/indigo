@@ -66,24 +66,10 @@ fn post_json(url: &str, payload: &Value, timeout: f64) -> Result<(u16, Value), S
     stream.write_all(&data).map_err(|e| errno_text(&e))?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| errno_text(&e))?;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "bad response".to_string())?;
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut body = raw[split + 4..].to_vec();
-    let status: u16 = head
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        body = dechunk(&body);
-    }
-    let text = String::from_utf8_lossy(&body).into_owned();
+    let parsed = crate::tlshttp::parse_response(&raw, true)?;
+    let status = parsed.status;
+    let body = parsed.body.as_slice();
+    let text = String::from_utf8_lossy(body).into_owned();
     let text = if text.is_empty() {
         "{}".to_string()
     } else {
@@ -101,25 +87,6 @@ fn errno_text(e: &std::io::Error) -> String {
     let n = e.raw_os_error().unwrap_or(0);
     let t = e.to_string();
     format!("[Errno {n}] {}", t.split(" (os error").next().unwrap_or(""))
-}
-
-fn dechunk(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let line = String::from_utf8_lossy(&b[i..i + j]);
-        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        let start = i + j + 2;
-        out.extend_from_slice(&b[start..(start + n).min(b.len())]);
-        i = start + n + 2;
-    }
-    out
 }
 
 fn truthy(v: Option<&Value>) -> bool {
