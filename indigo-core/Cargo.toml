@@ -28,6 +28,7 @@ zeroize = { version = "1.9", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["process", "time", "std"] }
 getrandom = "0.3"
 sha2 = { version = "0.11", default-features = false, features = ["alloc"] }
+libc = "0.2"
 indigo-view-model = { path = "../indigo-view-model" }
 # Test-only: the e2e-proof journey binary module renders the framebuffer UI.
 # Off by default; default/release indigo-core builds do not depend on indigo-ui.
@@ -60,3 +61,8 @@ e2e-proof = ["dep:indigo-ui"]
 # commands from the separate indigo-ui process). Off by default; no extra
 # dependencies and never enabled in release builds.
 live-ui-proof = ["rustix/net"]
+
+[dev-dependencies]
+rusqlite = { version = "0.43", default-features = false }
+rmp-serde = { version = "1.3", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }

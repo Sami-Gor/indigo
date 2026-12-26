@@ -32,7 +32,7 @@ use rusqlite::{
 use serde::{Serialize, de::DeserializeOwned};
 use tracing::{debug, error, trace, warn};
 use vodozemac::base64_encode;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     OpenStoreError, RuntimeConfig, Secret,
@@ -898,6 +898,67 @@ pub(crate) trait EncryptableStore {
         } else {
             Ok(Cow::Borrowed(value))
         }
+    }
+
+    /// Encrypt a row value with row-bound AEAD AAD (store format v2).
+    fn encode_row(&self, table: &str, key_parts: &[&[u8]], plaintext: &[u8]) -> Result<Vec<u8>> {
+        match self.get_cypher() {
+            Some(cipher) => crate::integrity::seal_row(cipher, table, key_parts, plaintext),
+            None => Ok(plaintext.to_vec()),
+        }
+    }
+
+    /// Decrypt a row-bound v2 value with the query's table and key columns.
+    fn decode_row(
+        &self,
+        table: &str,
+        key_parts: &[&[u8]],
+        value: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        match self.get_cypher() {
+            Some(cipher) => crate::integrity::open_row(cipher, table, key_parts, value),
+            None => Ok(Zeroizing::new(value.to_vec())),
+        }
+    }
+
+    fn serialize_value_row(
+        &self,
+        table: &str,
+        key_parts: &[&[u8]],
+        value: &impl Serialize,
+    ) -> Result<Vec<u8>> {
+        let serialized = Zeroizing::new(rmp_serde::to_vec_named(value)?);
+        self.encode_row(table, key_parts, &serialized)
+    }
+
+    fn deserialize_value_row<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        key_parts: &[&[u8]],
+        value: &[u8],
+    ) -> Result<T> {
+        let decoded = self.decode_row(table, key_parts, value)?;
+        Ok(rmp_serde::from_slice(&decoded)?)
+    }
+
+    fn serialize_json_row(
+        &self,
+        table: &str,
+        key_parts: &[&[u8]],
+        value: &impl Serialize,
+    ) -> Result<Vec<u8>> {
+        let serialized = Zeroizing::new(serde_json::to_vec(value)?);
+        self.encode_row(table, key_parts, &serialized)
+    }
+
+    fn deserialize_json_row<T: DeserializeOwned>(
+        &self,
+        table: &str,
+        key_parts: &[&[u8]],
+        value: &[u8],
+    ) -> Result<T> {
+        let decoded = self.decode_row(table, key_parts, value)?;
+        Ok(serde_json::from_slice(&decoded)?)
     }
 
     fn serialize_value(&self, value: &impl Serialize) -> Result<Vec<u8>> {
