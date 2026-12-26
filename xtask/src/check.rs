@@ -1,5 +1,4 @@
-//! Test-homeserver TLS check, ported from scripts/test-homeserver-check.py.
-//! Kept behaviour-identical to the Python script, which stays in place.
+//! Test-homeserver TLS check (`cargo xtask homeserver check`).
 
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -8,13 +7,14 @@ use serde_json::Value;
 
 use crate::tlshttp;
 
-const USAGE: &str = "usage: test-homeserver-check.py [-h] --state-dir STATE_DIR [--timeout TIMEOUT]";
+const USAGE: &str =
+    "usage: cargo xtask homeserver check [-h] --state-dir STATE_DIR [--timeout TIMEOUT]";
 
-const HELP: &str = "usage: test-homeserver-check.py [-h] --state-dir STATE_DIR [--timeout TIMEOUT]\n\nVerify the local test homeserver over TLS as the guest name would reach it.\n\nConnects to 127.0.0.1:<tls-port> (the same target VIOLET_NET_HOSTS maps the\nchosen server name to), performs the TLS handshake with SNI and hostname\nverification for <server-name> against the generated ca.pem, then:\n\n  1. GET  /_matrix/client/versions  (expects 200 and a \"versions\" field)\n  2. POST /_matrix/client/v3/login  (password login with the throwaway account)\n\nPrints only statuses and TLS facts; never prints the password, access token,\nresponse body, or request headers.\n\nPython 3.9+; standard library only.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
+const HELP: &str = "usage: cargo xtask homeserver check [-h] --state-dir STATE_DIR [--timeout TIMEOUT]\n\nVerify the local test homeserver over TLS as the guest name would reach it.\n\nConnects to 127.0.0.1:<tls-port> (the same target VIOLET_NET_HOSTS maps the\nchosen server name to), performs the TLS handshake with SNI and hostname\nverification for <server-name> against the generated ca.pem, then:\n\n  1. GET  /_matrix/client/versions  (expects 200 and a \"versions\" field)\n  2. POST /_matrix/client/v3/login  (password login with the throwaway account)\n\nPrints only statuses and TLS facts; never prints the password, access token,\nresponse body, or request headers.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
 
 fn arg_error(msg: &str) -> ! {
     eprintln!("{USAGE}");
-    eprintln!("test-homeserver-check.py: error: {msg}");
+    eprintln!("cargo xtask homeserver check: error: {msg}");
     exit(2)
 }
 
@@ -65,7 +65,13 @@ pub fn check(args: &[String]) {
                 None => {
                     i += 1;
                     match args.get(i) {
-                        Some(v) if !(v.starts_with('-') && v.len() > 1 && v[1..].parse::<f64>().is_err()) => v.clone(),
+                        Some(v)
+                            if !(v.starts_with('-')
+                                && v.len() > 1
+                                && v[1..].parse::<f64>().is_err()) =>
+                        {
+                            v.clone()
+                        }
                         _ => arg_error(&format!("argument {opt}: expected one argument")),
                     }
                 }
@@ -73,7 +79,9 @@ pub fn check(args: &[String]) {
             if opt == "--state-dir" {
                 state_dir = Some(v);
             } else {
-                timeout = v.trim().parse::<f64>().unwrap_or_else(|_| arg_error(&format!("argument --timeout: invalid float value: '{v}'")));
+                timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
+                    arg_error(&format!("argument --timeout: invalid float value: '{v}'"))
+                });
             }
             i += 1;
             continue;
@@ -85,7 +93,10 @@ pub fn check(args: &[String]) {
         arg_error("the following arguments are required: --state-dir");
     }
     if !unrecognized.is_empty() {
-        arg_error(&format!("unrecognized arguments: {}", unrecognized.join(" ")));
+        arg_error(&format!(
+            "unrecognized arguments: {}",
+            unrecognized.join(" ")
+        ));
     }
 
     let state = PathBuf::from(state_dir.unwrap());
@@ -95,10 +106,20 @@ pub fn check(args: &[String]) {
             Ok(v) => v,
             Err(e) => fail(&format!("cannot read credentials.json: {e}")),
         },
-        Err(e) => fail(&format!("cannot read credentials.json: {}: '{}'", tlshttp::errno_text(&e), creds_path.display())),
+        Err(e) => fail(&format!(
+            "cannot read credentials.json: {}: '{}'",
+            tlshttp::errno_text(&e),
+            creds_path.display()
+        )),
     };
-    let server_name = creds.get("server_name").map(py_str).unwrap_or_else(|| fail("'server_name'"));
-    let tls_port: u16 = creds.get("tls_port").and_then(|v| v.as_u64()).unwrap_or_else(|| fail("'tls_port'")) as u16;
+    let server_name = creds
+        .get("server_name")
+        .map(py_str)
+        .unwrap_or_else(|| fail("'server_name'"));
+    let tls_port: u16 = creds
+        .get("tls_port")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(|| fail("'tls_port'")) as u16;
     let ca_cert = match creds.get("ca_cert") {
         Some(Value::String(s)) if !s.is_empty() => s.clone(),
         _ => state.join("ca.pem").to_string_lossy().into_owned(),
@@ -109,9 +130,22 @@ pub fn check(args: &[String]) {
     };
     let ua = "indigo-test-homeserver-check/1";
 
-    let resp = match tlshttp::request(&cfg, "127.0.0.1", tls_port, &server_name, "GET", "/_matrix/client/versions", None, &[], ua, timeout) {
+    let resp = match tlshttp::request(
+        &cfg,
+        "127.0.0.1",
+        tls_port,
+        &server_name,
+        "GET",
+        "/_matrix/client/versions",
+        None,
+        &[],
+        ua,
+        timeout,
+    ) {
         Ok(r) => r,
-        Err(e) => fail(&format!("TLS request to {server_name} via 127.0.0.1:{tls_port} failed: {e}")),
+        Err(e) => fail(&format!(
+            "TLS request to {server_name} via 127.0.0.1:{tls_port} failed: {e}"
+        )),
     };
     if resp.status != 200 {
         fail(&format!("versions status={}", resp.status));
@@ -123,7 +157,10 @@ pub fn check(args: &[String]) {
     if doc.get("versions").is_none() {
         fail("versions response has no 'versions' field");
     }
-    println!("check: versions status=200 tls={} server_name={server_name} cert=valid", resp.tls_version);
+    println!(
+        "check: versions status=200 tls={} server_name={server_name} cert=valid",
+        resp.tls_version
+    );
 
     let login = serde_json::json!({
         "type": "m.login.password",
@@ -133,7 +170,18 @@ pub fn check(args: &[String]) {
         "initial_device_display_name": "Indigo QEMU test check",
     });
     let payload = serde_json::to_vec(&login).unwrap_or_default();
-    let resp = match tlshttp::request(&cfg, "127.0.0.1", tls_port, &server_name, "POST", "/_matrix/client/v3/login", Some(&payload), &[], ua, timeout) {
+    let resp = match tlshttp::request(
+        &cfg,
+        "127.0.0.1",
+        tls_port,
+        &server_name,
+        "POST",
+        "/_matrix/client/v3/login",
+        Some(&payload),
+        &[],
+        ua,
+        timeout,
+    ) {
         Ok(r) => r,
         Err(e) => fail(&format!("TLS login to {server_name} failed: {e}")),
     };
@@ -153,7 +201,11 @@ pub fn check(args: &[String]) {
     }
     println!(
         "check: login status=200 token=received(not printed) user_id_stored={}",
-        if truthy(doc.get("user_id")) { "true" } else { "false" }
+        if truthy(doc.get("user_id")) {
+            "true"
+        } else {
+            "false"
+        }
     );
     let _: &Path = &state;
     exit(0);

@@ -980,7 +980,7 @@ Landed on `main`: **`8088c7fa736e2cffb98214be139acda637cef84f`** (pushed). The C
   and `sync::tests::parses_minimal_sync_and_wipes_body`). The optional
   post-merge host smoke was skipped because the throwaway test homeserver
   state had been purged; host live `/sync` + `/keys/query` verification had
-  passed earlier at CP4 implementation (`scripts/test-homeserver-cp4-verify.py`).
+  passed earlier at CP4 implementation (`cargo xtask homeserver cp4-verify`).
   Fogona handset gate remains **OPEN**.
 - **Next milestone:** Stage 3 — Radio-Resilient Sync & Offline Queue
   (backoff+jitter, encrypted outbound queue, idempotent `txn_id`, caps on

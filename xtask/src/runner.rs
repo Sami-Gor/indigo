@@ -975,7 +975,7 @@ fn two_boot(
         let config_path = state.join("test-config.json");
         if !mapping.exists() || !config_path.exists() {
             die(&format!(
-                "missing test homeserver state under {}; run scripts/test-homeserver-start.sh and scripts/test-homeserver-test-config.py",
+                "missing test homeserver state under {}; run cargo xtask homeserver start and cargo xtask homeserver test-config",
                 state.display()
             ));
         }

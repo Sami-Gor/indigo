@@ -1,6 +1,4 @@
-//! Stage 2 CP3 host protocol check, ported from
-//! scripts/test-homeserver-cp3-protocol.py. Kept behaviour-identical to the
-//! Python script, which stays in place.
+//! Stage 2 CP3 host protocol check (`cargo xtask homeserver cp3-protocol`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,9 +8,9 @@ use serde_json::Value;
 
 use crate::tlshttp;
 
-const USAGE: &str = "usage: test-homeserver-cp3-protocol.py [-h] --state-dir STATE_DIR\n                                       [--timeout TIMEOUT]";
+const USAGE: &str = "usage: cargo xtask homeserver cp3-protocol [-h] --state-dir STATE_DIR\n                                       [--timeout TIMEOUT]";
 
-const HELP: &str = "usage: test-homeserver-cp3-protocol.py [-h] --state-dir STATE_DIR\n                                       [--timeout TIMEOUT]\n\nStage 2 CP3 host protocol check against the local throwaway test homeserver.\n\nUses the throwaway credentials from <state>/test-config.json over TLS (SNI +\nhostname verification against the generated ca.pem), reaching the same proxy\nname the guest uses (127.0.0.1:<tls-port>):\n\n  1. POST /_matrix/client/v3/login            (password login -> user_id,\n                                               device_id, access_token)\n  2. GET  /_matrix/client/v3/account/whoami   (token login / validation:\n                                               same user_id and device_id)\n\nPrints only statuses and booleans; never prints the password, access token,\nresponse body, or request headers.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
+const HELP: &str = "usage: cargo xtask homeserver cp3-protocol [-h] --state-dir STATE_DIR\n                                       [--timeout TIMEOUT]\n\nStage 2 CP3 host protocol check against the local throwaway test homeserver.\n\nUses the throwaway credentials from <state>/test-config.json over TLS (SNI +\nhostname verification against the generated ca.pem), reaching the same proxy\nname the guest uses (127.0.0.1:<tls-port>):\n\n  1. POST /_matrix/client/v3/login            (password login -> user_id,\n                                               device_id, access_token)\n  2. GET  /_matrix/client/v3/account/whoami   (token login / validation:\n                                               same user_id and device_id)\n\nPrints only statuses and booleans; never prints the password, access token,\nresponse body, or request headers.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
 
 const UA: &str = "indigo-test-homeserver-cp3/1";
 
@@ -63,11 +61,18 @@ pub(crate) fn or_empty_str(v: Option<&Value>) -> String {
 }
 
 pub(crate) fn key<'a>(v: &'a Value, k: &str) -> &'a Value {
-    v.get(k).unwrap_or_else(|| uncaught("KeyError", &format!("'{k}'")))
+    v.get(k)
+        .unwrap_or_else(|| uncaught("KeyError", &format!("'{k}'")))
 }
 
 /// Shared argparse subset for --state-dir (required) and --timeout.
-pub(crate) fn parse_state_timeout(args: &[String], prog: &str, usage: &str, help: &str, default_timeout: f64) -> (String, f64) {
+pub(crate) fn parse_state_timeout(
+    args: &[String],
+    prog: &str,
+    usage: &str,
+    help: &str,
+    default_timeout: f64,
+) -> (String, f64) {
     let err = |m: &str| -> ! { arg_error_for(prog, usage, m) };
     let mut state_dir: Option<String> = None;
     let mut timeout = default_timeout;
@@ -89,7 +94,13 @@ pub(crate) fn parse_state_timeout(args: &[String], prog: &str, usage: &str, help
                 None => {
                     i += 1;
                     match args.get(i) {
-                        Some(v) if !(v.starts_with('-') && v.len() > 1 && v[1..].parse::<f64>().is_err()) => v.clone(),
+                        Some(v)
+                            if !(v.starts_with('-')
+                                && v.len() > 1
+                                && v[1..].parse::<f64>().is_err()) =>
+                        {
+                            v.clone()
+                        }
                         _ => err(&format!("argument {opt}: expected one argument")),
                     }
                 }
@@ -97,7 +108,9 @@ pub(crate) fn parse_state_timeout(args: &[String], prog: &str, usage: &str, help
             if opt == "--state-dir" {
                 state_dir = Some(v);
             } else {
-                timeout = v.trim().parse::<f64>().unwrap_or_else(|_| err(&format!("argument --timeout: invalid float value: '{v}'")));
+                timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
+                    err(&format!("argument --timeout: invalid float value: '{v}'"))
+                });
             }
             i += 1;
             continue;
@@ -109,7 +122,10 @@ pub(crate) fn parse_state_timeout(args: &[String], prog: &str, usage: &str, help
         err("the following arguments are required: --state-dir");
     }
     if !unrecognized.is_empty() {
-        err(&format!("unrecognized arguments: {}", unrecognized.join(" ")));
+        err(&format!(
+            "unrecognized arguments: {}",
+            unrecognized.join(" ")
+        ));
     }
     (state_dir.unwrap(), timeout)
 }
@@ -119,7 +135,8 @@ pub(crate) fn parse_state_timeout(args: &[String], prog: &str, usage: &str, help
 pub(crate) fn load_state(state: &Path, prefix: &str) -> (Value, Value) {
     let read_json = |name: &str| -> Result<Value, String> {
         let p = state.join(name);
-        let b = fs::read(&p).map_err(|e| format!("{}: '{}'", tlshttp::errno_text(&e), p.display()))?;
+        let b =
+            fs::read(&p).map_err(|e| format!("{}: '{}'", tlshttp::errno_text(&e), p.display()))?;
         let s = std::str::from_utf8(&b).map_err(|e| format!("'{e}'"))?;
         serde_json::from_str(s).map_err(|e| e.to_string())
     };
@@ -127,15 +144,27 @@ pub(crate) fn load_state(state: &Path, prefix: &str) -> (Value, Value) {
         eprintln!("{prefix}: failed: {m}");
         exit(1)
     };
-    let cfg = read_json("test-config.json").unwrap_or_else(|e| failp(format!("cannot read test-config.json/credentials.json: {e}")));
-    let creds = read_json("credentials.json").unwrap_or_else(|e| failp(format!("cannot read test-config.json/credentials.json: {e}")));
+    let cfg = read_json("test-config.json").unwrap_or_else(|e| {
+        failp(format!(
+            "cannot read test-config.json/credentials.json: {e}"
+        ))
+    });
+    let creds = read_json("credentials.json").unwrap_or_else(|e| {
+        failp(format!(
+            "cannot read test-config.json/credentials.json: {e}"
+        ))
+    });
     (cfg, creds)
 }
 
 pub(crate) fn tls_port_of(creds: &Value) -> u16 {
     match key(creds, "tls_port") {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) as i64 as u16,
-        Value::String(s) => s.trim().parse::<i64>().unwrap_or_else(|_| uncaught("ValueError", "invalid literal for int()")) as u16,
+        Value::String(s) => s
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|_| uncaught("ValueError", "invalid literal for int()"))
+            as u16,
         _ => uncaught("TypeError", "int() argument error"),
     }
 }
@@ -155,7 +184,13 @@ pub(crate) fn exc_name(e: &str) -> &'static str {
         "TimeoutError"
     } else if e.contains("[Errno 54]") || e.contains("reset by peer") {
         "ConnectionResetError"
-    } else if e.contains("certificate") || e.contains("tls") || e.contains("TLS") || e.contains("handshake") || e.contains("alert") || e.contains("peer closed") {
+    } else if e.contains("certificate")
+        || e.contains("tls")
+        || e.contains("TLS")
+        || e.contains("handshake")
+        || e.contains("alert")
+        || e.contains("peer closed")
+    {
         "SSLError"
     } else {
         "OSError"
@@ -179,11 +214,24 @@ pub(crate) fn request(
         Some(t) if !t.is_empty() => vec![("Authorization", format!("Bearer {t}"))],
         _ => vec![],
     };
-    tlshttp::request(cfg, "127.0.0.1", port, server_name, method, path, payload.as_deref(), &extra, ua, timeout)
+    tlshttp::request(
+        cfg,
+        "127.0.0.1",
+        port,
+        server_name,
+        method,
+        path,
+        payload.as_deref(),
+        &extra,
+        ua,
+        timeout,
+    )
 }
 
 pub(crate) fn parse_or_die(data: &[u8], msg: &str, prefix: &str) -> Value {
-    let parsed = std::str::from_utf8(data).ok().and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let parsed = std::str::from_utf8(data)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
     match parsed {
         Some(v) => v,
         None => {
@@ -194,7 +242,13 @@ pub(crate) fn parse_or_die(data: &[u8], msg: &str, prefix: &str) -> Value {
 }
 
 pub fn cp3_protocol(args: &[String]) {
-    let (state_dir, timeout) = parse_state_timeout(args, "test-homeserver-cp3-protocol.py", USAGE, HELP, 10.0);
+    let (state_dir, timeout) = parse_state_timeout(
+        args,
+        "cargo xtask homeserver cp3-protocol",
+        USAGE,
+        HELP,
+        10.0,
+    );
     let state = PathBuf::from(state_dir);
     let (cfgj, creds) = load_state(&state, "cp3-protocol");
     let server_name = py_str(key(&cfgj, "hostname"));
@@ -215,7 +269,17 @@ pub fn cp3_protocol(args: &[String]) {
         "password": key(&cfgj, "password").clone(),
         "initial_device_display_name": "indigo-cp3-protocol",
     });
-    let r = match request(&cfg, tls_port, &server_name, "POST", "/_matrix/client/v3/login", Some(&login), None, UA, timeout) {
+    let r = match request(
+        &cfg,
+        tls_port,
+        &server_name,
+        "POST",
+        "/_matrix/client/v3/login",
+        Some(&login),
+        None,
+        UA,
+        timeout,
+    ) {
         Ok(r) => r,
         Err(e) => fail(&format!("TLS login failed: {}", exc_name(&e))),
     };
@@ -235,7 +299,17 @@ pub fn cp3_protocol(args: &[String]) {
     );
 
     // 2. Token login / validation: whoami with the bearer token.
-    let r = match request(&cfg, tls_port, &server_name, "GET", "/_matrix/client/v3/account/whoami", None, Some(&token), UA, timeout) {
+    let r = match request(
+        &cfg,
+        tls_port,
+        &server_name,
+        "GET",
+        "/_matrix/client/v3/account/whoami",
+        None,
+        Some(&token),
+        UA,
+        timeout,
+    ) {
         Ok(r) => r,
         Err(e) => fail(&format!("TLS whoami failed: {}", exc_name(&e))),
     };

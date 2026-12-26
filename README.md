@@ -280,7 +280,7 @@ VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp2-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp2
 
 # Stage 2 CP3/CP4 need the throwaway test homeserver state
-# (scripts/test-homeserver-start.sh + test-homeserver-test-config.py):
+# (cargo xtask homeserver start + cargo xtask homeserver test-config):
 # CP3: password login + encrypted session restore
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage2-cp3-aarch64.sh
 VIOLETOS_DIR=/path/to/violetos ./scripts/package-stage2-cp3-aarch64.sh

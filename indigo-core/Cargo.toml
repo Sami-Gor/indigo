@@ -48,7 +48,7 @@ cp3-proof = []
 # verification + cross-signing trust persistence across a QEMU reboot).
 cp4-proof = []
 # Test-only: read the throwaway /etc/indigo/test-config.json written by
-# scripts/test-homeserver-test-config.py (off by default; never enabled in
+# cargo xtask homeserver test-config (off by default; never enabled in
 # release builds).
 test-homeserver = []
 # Stage 3 E2E QEMU-only journey (minimal framebuffer UI + core + IPC net).

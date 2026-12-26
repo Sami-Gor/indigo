@@ -1,7 +1,8 @@
 //! Repository task runner: `cargo xtask build|package <stage>`,
 //! `cargo xtask <probe|stage1|stage2-cp1..cp4> [image-dir]` (QEMU guest
 //! runners, legacy alias `cargo xtask run <kind> [image-dir]`) and
-//! `cargo xtask homeserver ...`.
+//! `cargo xtask homeserver start|stop|prepare|make-certs|tls-proxy|register|
+//! check|probe|test-config|cp3-protocol|cp4-verify ...`.
 //!
 //! `build` reproduces scripts/build-*-aarch64.sh: the same relro_seal.rs
 //! compilation, the same NDK clang / llvm-ar / rust-lld environment and
@@ -32,7 +33,7 @@ mod tlsproxy;
 
 const TARGET: &str = "aarch64-unknown-linux-musl";
 
-const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4>\n       cargo xtask <probe|stage1|stage2-cp1|stage2-cp2|stage2-cp3|stage2-cp4> [image-dir]\n       cargo xtask run <probe|stage1|cp1|cp2|cp3|cp4> [image-dir]\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver start [options]";
+const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4>\n       cargo xtask <probe|stage1|stage2-cp1|stage2-cp2|stage2-cp3|stage2-cp4> [image-dir]\n       cargo xtask run <probe|stage1|cp1|cp2|cp3|cp4> [image-dir]\n       cargo xtask homeserver start [options]\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver prepare|make-certs|tls-proxy|register|check|probe|test-config|cp3-protocol|cp4-verify ...";
 
 /// Per-stage differences between the six scripts/build-*-aarch64.sh.
 struct Stage {
@@ -273,6 +274,9 @@ fn main() {
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "check" => check::check(rest),
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "register" => {
             register::register(rest)
+        }
+        [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "make-certs" => {
+            prepare::make_certs(rest)
         }
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "prepare" => prepare::prepare(rest),
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "start" => {

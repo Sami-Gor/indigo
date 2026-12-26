@@ -32,7 +32,6 @@ from pathlib import Path
 import re
 import shutil
 import socket
-import ssl
 import subprocess
 import sys
 import tempfile
@@ -75,30 +74,22 @@ def resolve_image(arg):
     raise SystemExit(f"missing AArch64 image at {p} (need qemu64.json + initfs.cpio)")
 
 
-def pick_python_with_openssl3():
-    if os.environ.get("TEST_HOMESERVER_PYTHON"):
-        return os.environ["TEST_HOMESERVER_PYTHON"]
-    cands = []
-    for name in ("python3.13", "python3.12", "python3.11", "python3"):
-        p = shutil.which(name)
-        if p:
-            cands.append(p)
-    local = Path.home() / ".local/bin"
-    for name in ("python3.13", "python3.12", "python3.11"):
-        p = local / name
-        if p.is_file() and os.access(p, os.X_OK):
-            cands.append(str(p))
-    for cand in cands:
-        try:
-            out = subprocess.run(
-                [cand, "-c", "import ssl; print(ssl.OPENSSL_VERSION)"],
-                capture_output=True, text=True, timeout=5, check=False,
-            )
-            if out.returncode == 0 and (out.stdout.startswith("OpenSSL 3") or out.stdout.startswith("OpenSSL 4")):
-                return cand
-        except Exception:
-            continue
-    return sys.executable
+def xtask_binary():
+    """Build and return the workspace xtask executable for Rust homeserver commands."""
+    cargo = os.environ.get("CARGO", "cargo")
+    subprocess.run(
+        [cargo, "build", "--quiet", "--locked", "-p", "xtask", "--bin", "xtask"],
+        cwd=str(ROOT), check=True,
+    )
+    meta = subprocess.run(
+        [cargo, "metadata", "--format-version", "1", "--no-deps"],
+        cwd=str(ROOT), capture_output=True, text=True, check=True,
+    )
+    target = Path(json.loads(meta.stdout)["target_directory"])
+    exe = target / "debug" / ("xtask.exe" if os.name == "nt" else "xtask")
+    if not exe.is_file():
+        raise RuntimeError(f"xtask binary not found at {exe}")
+    return str(exe)
 
 
 def free_port():
@@ -128,14 +119,14 @@ def ensure_test_homeserver(state):
     for p in (cfg_path, map_path, ca_path, creds_path):
         if not p.is_file():
             raise SystemExit(
-                f"missing {p}; run scripts/test-homeserver-start.sh and "
-                "scripts/test-homeserver-test-config.py first"
+                f"missing {p}; run cargo xtask homeserver start and "
+                "cargo xtask homeserver test-config first"
             )
     creds = json.loads(creds_path.read_text())
     if not wait_port(int(creds["tls_port"]), 2.0):
         raise SystemExit(
             "test homeserver TLS proxy is not listening; start it with "
-            "scripts/test-homeserver-start.sh (state: build/tmp/test-homeserver)"
+            "cargo xtask homeserver start (state: build/tmp/test-homeserver)"
         )
     cfg = json.loads(cfg_path.read_text())
     mapping = map_path.read_text().strip()
@@ -143,8 +134,13 @@ def ensure_test_homeserver(state):
 
 
 def start_untrusted_proxy(state, creds, work):
-    """Second TLS proxy with a server cert signed by an untrusted CA."""
-    import importlib.util
+    """Second TLS proxy with a server cert signed by an untrusted CA.
+
+    Uses the xtask Rust `homeserver make-certs` helper (backdated validity like
+    the trusted homeserver state, distinct CA CN) and the xtask Rust
+    `homeserver tls-proxy`, so the rejection P3 asserts is specifically an
+    untrusted issuer rather than a clock-validity failure.
+    """
     hostname = creds["server_name"]
     http_port = int(creds["http_port"])
     port = free_port()
@@ -152,22 +148,21 @@ def start_untrusted_proxy(state, creds, work):
     if d.exists():
         shutil.rmtree(str(d))
     d.mkdir(parents=True, exist_ok=True)
-    spec = importlib.util.spec_from_file_location(
-        "indigo_test_homeserver_prepare", ROOT / "scripts/test-homeserver-prepare.py"
+    xtask = xtask_binary()
+    subprocess.run(
+        [xtask, "homeserver", "make-certs", "--out-dir", str(d),
+         "--server-name", hostname, "--ca-cn", "Indigo untrusted test CA"],
+        cwd=str(ROOT), check=True,
     )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    # Backdated validity (same helper as the trusted homeserver state) so
-    # the rejection is specifically an untrusted issuer, not a clock skew.
-    _ca_pem, srv_pem, srv_key = mod.make_certificates(d, hostname, ca_cn="Indigo untrusted test CA")
-    py = pick_python_with_openssl3()
+    srv_pem = d / "server.pem"
+    srv_key = d / "server-key.pem"
     log_file = open(d / "proxy.log", "ab")
     proc = subprocess.Popen(
-        [py, str(ROOT / "scripts/test-homeserver-tls-proxy.py"),
+        [xtask, "homeserver", "tls-proxy",
          "--listen-host", "127.0.0.1", "--listen-port", str(port),
          "--upstream-host", "127.0.0.1", "--upstream-port", str(http_port),
          "--cert", str(srv_pem), "--key", str(srv_key), "--server-name", hostname],
-        stdout=subprocess.DEVNULL, stderr=log_file,
+        stdout=subprocess.DEVNULL, stderr=log_file, cwd=str(ROOT),
     )
     if not wait_port(port, 10.0):
         proc.terminate()
