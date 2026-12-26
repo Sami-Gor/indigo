@@ -14,23 +14,25 @@ use std::fmt;
 use matrix_sdk_crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_crypto::types::requests::{AnyOutgoingRequest, OutgoingRequest};
 use matrix_sdk_crypto::{
-    DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, OlmMachine, OlmMachineBuilder,
-    TrustRequirement,
+    CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, LocalTrust,
+    OlmError, OlmMachine, OlmMachineBuilder, SessionRecipientCollectionError, TrustRequirement,
 };
 use matrix_sdk_sqlite::SqliteCryptoStore;
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use ruma::api::auth_scheme::SendAccessToken;
 use ruma::api::client::keys::claim_keys::v3::OneTimeKeys;
 use ruma::api::client::keys::{claim_keys, get_keys, upload_keys};
 use ruma::api::client::sync::sync_events::DeviceLists;
 use ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
 use ruma::api::{MatrixVersion, OutgoingRequestExt, SupportedVersions};
+use ruma::events::room::encryption::RoomEncryptionEventContent;
+use ruma::events::room::history_visibility::HistoryVisibility;
 use ruma::events::room::message::RoomMessageEventContent;
 use ruma::events::{AnyMessageLikeEventContent, AnyToDeviceEvent, MessageLikeEventContent};
 use ruma::serde::Raw;
 use ruma::{DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, RoomId, TransactionId, UInt, UserId};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 use crate::auth::{AuthError, AuthorizedRequest, RequestAuth, RequestShape};
 use crate::protocol::{
@@ -60,6 +62,8 @@ pub enum MachineError {
     OutgoingTooMany,
     OutgoingBodyTooLarge,
     Roundtrip(&'static str),
+    /// Room-key sharing refused/failed under the verified-only policy.
+    RoomKeySharing(&'static str),
 }
 
 impl fmt::Display for MachineError {
@@ -77,11 +81,50 @@ impl fmt::Display for MachineError {
             MachineError::OutgoingTooMany => write!(f, "too many outgoing requests"),
             MachineError::OutgoingBodyTooLarge => write!(f, "outgoing request body exceeds cap"),
             MachineError::Roundtrip(r) => write!(f, "roundtrip failed: {r}"),
+            MachineError::RoomKeySharing(r) => write!(f, "room-key sharing error: {r}"),
         }
     }
 }
 
 impl std::error::Error for MachineError {}
+
+/// Indigo's default encryption/sharing settings for room keys: verified-only
+/// distribution with [`CollectStrategy::OnlyTrustedDevices`]. Never uses the
+/// vendored `EncryptionSettings::default()` (which is `AllDevices`).
+pub fn default_encryption_settings() -> EncryptionSettings {
+    EncryptionSettings::new(
+        RoomEncryptionEventContent::with_recommended_defaults(),
+        HistoryVisibility::Shared,
+        CollectStrategy::OnlyTrustedDevices,
+    )
+}
+
+fn map_key_sharing_error(e: &OlmError) -> MachineError {
+    match e {
+        OlmError::SessionRecipientCollectionError(
+            SessionRecipientCollectionError::VerifiedUserHasUnsignedDevice(_),
+        ) => MachineError::RoomKeySharing("verified_user_unsigned_device"),
+        OlmError::SessionRecipientCollectionError(
+            SessionRecipientCollectionError::VerifiedUserChangedIdentity(_),
+        ) => MachineError::RoomKeySharing("verified_user_identity_changed"),
+        OlmError::SessionRecipientCollectionError(
+            SessionRecipientCollectionError::CrossSigningNotSetup,
+        ) => MachineError::RoomKeySharing("cross_signing_not_setup"),
+        OlmError::SessionRecipientCollectionError(
+            SessionRecipientCollectionError::SendingFromUnverifiedDevice,
+        ) => MachineError::RoomKeySharing("sending_from_unverified_device"),
+        _ => MachineError::RoomKeySharing("share_failed"),
+    }
+}
+
+/// Mirror the library's `CollectStrategy::OnlyTrustedDevices` trust decision.
+fn device_allowed_by_trust_policy(device: &matrix_sdk_crypto::Device) -> bool {
+    match device.local_trust_state() {
+        LocalTrust::BlackListed => false,
+        LocalTrust::Verified | LocalTrust::Ignored => true,
+        LocalTrust::Unset => device.is_cross_signing_trusted(),
+    }
+}
 
 /// Presence of public identity keys, as booleans only. The key bytes are never
 /// exposed by this API.
@@ -187,7 +230,10 @@ impl fmt::Debug for CoreMachine {
 impl CoreMachine {
     /// Create an in-memory OlmMachine (default MemoryStore; no persistent keys
     /// exist after the process exits).
-    pub async fn new_in_memory(user_id: &UserId, device_id: &DeviceId) -> Result<Self, MachineError> {
+    pub async fn new_in_memory(
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<Self, MachineError> {
         let machine = OlmMachineBuilder::new(user_id, device_id)
             .build()
             .await
@@ -310,7 +356,11 @@ impl CoreMachine {
         let mut decrypted_events = 0usize;
         let mut unable_to_decrypt = 0usize;
         for ev in &parsed.encrypted_timeline {
-            match self.machine.decrypt_room_event(&ev.event, &ev.room_id, &settings).await {
+            match self
+                .machine
+                .decrypt_room_event(&ev.event, &ev.room_id, &settings)
+                .await
+            {
                 Ok(_) => decrypted_events += 1,
                 Err(_) => unable_to_decrypt += 1,
             }
@@ -325,19 +375,92 @@ impl CoreMachine {
         })
     }
 
-    /// Ensure an outbound Megolm session exists for `room_id` (used by the
-    /// Checkpoint 2 crash-writer to exercise committed ratchet state).
-    pub async fn ensure_outbound_group_session(&self, room_id: &RoomId) -> Result<(), MachineError> {
+    /// Ensure an outbound Megolm session exists for `room_id` under the
+    /// verified-only room-key distribution policy.
+    pub async fn ensure_outbound_group_session(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<(), MachineError> {
         let _ = self
             .machine
-            .share_room_key(room_id, std::iter::once(self.machine.user_id()), EncryptionSettings::default())
+            .share_room_key(
+                room_id,
+                std::iter::once(self.machine.user_id()),
+                default_encryption_settings(),
+            )
             .await
-            .map_err(|_| MachineError::Crypto("share_room_key"))?;
+            .map_err(|e| map_key_sharing_error(&e))?;
         Ok(())
     }
 
+    /// Share the room key for `room_id` with explicit users under the
+    /// verified-only policy. Fails closed with a typed static error when no
+    /// trusted recipient device exists, instead of sharing with unverified
+    /// devices or panicking.
+    async fn share_room_key_verified_only(
+        &self,
+        room_id: &RoomId,
+        users: &[&UserId],
+    ) -> Result<Vec<Arc<matrix_sdk_crypto::types::requests::ToDeviceRequest>>, MachineError> {
+        let mut known_devices = 0usize;
+        let mut trusted_devices = 0usize;
+        for &user in users {
+            let devices = self
+                .machine
+                .get_user_devices(user, None)
+                .await
+                .map_err(|_| MachineError::Store("get_user_devices"))?;
+            for device in devices.devices() {
+                if device.user_id() == self.machine.user_id()
+                    && device.device_id() == self.machine.device_id()
+                {
+                    continue;
+                }
+                known_devices += 1;
+                if device_allowed_by_trust_policy(&device) {
+                    trusted_devices += 1;
+                }
+            }
+        }
+        if trusted_devices == 0 {
+            return Err(MachineError::RoomKeySharing(if known_devices == 0 {
+                "no_trusted_recipients"
+            } else {
+                "unverified_recipients"
+            }));
+        }
+        self.machine
+            .share_room_key(
+                room_id,
+                users.iter().copied(),
+                default_encryption_settings(),
+            )
+            .await
+            .map_err(|e| map_key_sharing_error(&e))
+    }
+
+    /// Verify that a usable outbound Megolm session exists before encrypting,
+    /// so a missing/expired session returns a typed static error instead of
+    /// hitting `encrypt_room_event`'s internal panic.
+    async fn require_usable_outbound_session(&self, room_id: &RoomId) -> Result<(), MachineError> {
+        let session = self
+            .machine
+            .store()
+            .get_outbound_group_session(room_id)
+            .await
+            .map_err(|_| MachineError::Store("outbound_group_session"))?;
+        match session {
+            Some(s) if !s.expired() && !s.invalidated() => Ok(()),
+            Some(_) => Err(MachineError::RoomKeySharing("outbound_session_expired")),
+            None => Err(MachineError::RoomKeySharing("no_outbound_session")),
+        }
+    }
+
     /// Rotate (discard) the outbound Megolm session for `room_id`.
-    pub async fn discard_outbound_group_session(&self, room_id: &RoomId) -> Result<bool, MachineError> {
+    pub async fn discard_outbound_group_session(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<bool, MachineError> {
         self.machine
             .discard_room_key(room_id)
             .await
@@ -347,8 +470,15 @@ impl CoreMachine {
     /// Encrypt a probe message on the room's outbound Megolm session,
     /// committing the advanced ratchet to the store. Returns only whether the
     /// ciphertext hides the plaintext canary (never logs the plaintext).
-    pub async fn encrypt_probe_message(&self, room_id: &RoomId, text: &str) -> Result<bool, MachineError> {
-        Ok(self.encrypt_probe_meta(room_id, text).await?.hides_plaintext)
+    pub async fn encrypt_probe_message(
+        &self,
+        room_id: &RoomId,
+        text: &str,
+    ) -> Result<bool, MachineError> {
+        Ok(self
+            .encrypt_probe_meta(room_id, text)
+            .await?
+            .hides_plaintext)
     }
 
     /// Encrypt a probe message and return non-secret evidence about the
@@ -357,8 +487,14 @@ impl CoreMachine {
     /// (hex, never the plaintext or key material). Used by Checkpoint 3 to
     /// prove the SAME persisted outbound Megolm session (ratchet state)
     /// survives a restart.
-    pub async fn encrypt_probe_meta(&self, room_id: &RoomId, text: &str) -> Result<EncryptMeta, MachineError> {
-        let content = AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(text));
+    pub async fn encrypt_probe_meta(
+        &self,
+        room_id: &RoomId,
+        text: &str,
+    ) -> Result<EncryptMeta, MachineError> {
+        self.require_usable_outbound_session(room_id).await?;
+        let content =
+            AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(text));
         let encrypted = self
             .machine
             .encrypt_room_event(room_id, content)
@@ -366,9 +502,12 @@ impl CoreMachine {
             .map_err(|_| MachineError::Crypto("encrypt_room_event"))?;
         let json = encrypted.content.json().get();
         let hides_plaintext = !json.contains(text);
-        let value: Value =
-            serde_json::from_str(json).map_err(|_| MachineError::Serialization("encrypted_json"))?;
-        let session_id = value.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+        let value: Value = serde_json::from_str(json)
+            .map_err(|_| MachineError::Serialization("encrypted_json"))?;
+        let session_id = value
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if session_id.is_empty() {
             return Err(MachineError::Crypto("missing_session_id"));
         }
@@ -378,7 +517,10 @@ impl CoreMachine {
         for b in h.finalize() {
             fingerprint.push_str(&format!("{b:02x}"));
         }
-        Ok(EncryptMeta { hides_plaintext, session_id_fingerprint: fingerprint })
+        Ok(EncryptMeta {
+            hides_plaintext,
+            session_id_fingerprint: fingerprint,
+        })
     }
 
     /// Encrypt a room message body on the room's outbound Megolm session and
@@ -391,7 +533,9 @@ impl CoreMachine {
         room_id: &RoomId,
         text: &str,
     ) -> Result<(Value, bool), MachineError> {
-        let content = AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(text));
+        self.require_usable_outbound_session(room_id).await?;
+        let content =
+            AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(text));
         let encrypted = self
             .machine
             .encrypt_room_event(room_id, content)
@@ -399,8 +543,8 @@ impl CoreMachine {
             .map_err(|_| MachineError::Crypto("encrypt_room_event"))?;
         let json = encrypted.content.json().get();
         let hides_plaintext = !json.contains(text);
-        let value: Value =
-            serde_json::from_str(json).map_err(|_| MachineError::Serialization("encrypted_json"))?;
+        let value: Value = serde_json::from_str(json)
+            .map_err(|_| MachineError::Serialization("encrypted_json"))?;
         Ok((value, hides_plaintext))
     }
 
@@ -417,11 +561,16 @@ impl CoreMachine {
         let keys = self.machine.identity_keys();
         let ed = !keys.ed25519.to_base64().is_empty();
         let curve = !keys.curve25519.to_base64().is_empty();
-        IdentityPresence { ed25519_present: ed, curve25519_present: curve }
+        IdentityPresence {
+            ed25519_present: ed,
+            curve25519_present: curve,
+        }
     }
 
     fn decryption_settings() -> DecryptionSettings {
-        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted }
+        DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        }
     }
 
     /// Trigger one-time-key generation via the normal sync path (a sync
@@ -444,7 +593,11 @@ impl CoreMachine {
             )
             .await
             .map_err(|_| MachineError::Crypto("receive_sync_changes"))?;
-        let requests = self.machine.outgoing_requests().await.map_err(|_| MachineError::Store("outgoing"))?;
+        let requests = self
+            .machine
+            .outgoing_requests()
+            .await
+            .map_err(|_| MachineError::Store("outgoing"))?;
         for outgoing in &requests {
             if let AnyOutgoingRequest::KeysUpload(req) = outgoing.request() {
                 return Ok(req.one_time_keys.len());
@@ -464,7 +617,9 @@ impl CoreMachine {
     /// -> `AuthorizedRequest`, which requires a validated `AccessToken` or an
     /// explicit `RequestAuth::Unauthenticated` and rejects empty/whitespace
     /// bearer tokens before any header can be emitted.
-    fn shape_only_from_http(req: ruma::exports::http::Request<Vec<u8>>) -> Result<OutgoingHttp, MachineError> {
+    fn shape_only_from_http(
+        req: ruma::exports::http::Request<Vec<u8>>,
+    ) -> Result<OutgoingHttp, MachineError> {
         // Split the request: headers are dropped here and never read.
         let (parts, body) = req.into_parts();
         let method = match parts.method.as_str() {
@@ -474,12 +629,14 @@ impl CoreMachine {
             _ => return Err(MachineError::Shape("method")),
         };
         let path = parts.uri.path().to_string();
-        let shape = RequestShape::new(method, path, body).map_err(|e| MachineError::Auth(auth_error_code(e)))?;
+        let shape = RequestShape::new(method, path, body)
+            .map_err(|e| MachineError::Auth(auth_error_code(e)))?;
         Ok(OutgoingHttp {
             method: shape.method,
             path: shape.path.clone(),
             body: {
-                let limit = crate::protocol::max_body_len(crate::protocol::MSG_HTTP_REQUEST).unwrap_or(0);
+                let limit =
+                    crate::protocol::max_body_len(crate::protocol::MSG_HTTP_REQUEST).unwrap_or(0);
                 SecretBuffer::from_vec(shape.body_bytes().to_vec(), limit)
                     .map_err(|_| MachineError::OutgoingBodyTooLarge)?
             },
@@ -487,19 +644,22 @@ impl CoreMachine {
     }
 
     fn ruma_shape_only(outgoing: &OutgoingRequest) -> Result<OutgoingHttp, MachineError> {
-        let wrap = |method: u8, path: String, bytes: Vec<u8>| -> Result<OutgoingHttp, MachineError> {
-            let shape = RequestShape::new(method, path, bytes)
-                .map_err(|e| MachineError::Auth(auth_error_code(e)))?;
-            Ok(OutgoingHttp {
-                method: shape.method,
-                path: shape.path.clone(),
-                body: {
-                    let limit = crate::protocol::max_body_len(crate::protocol::MSG_HTTP_REQUEST).unwrap_or(0);
-                    SecretBuffer::from_vec(shape.body_bytes().to_vec(), limit)
-                        .map_err(|_| MachineError::OutgoingBodyTooLarge)?
-                },
-            })
-        };
+        let wrap =
+            |method: u8, path: String, bytes: Vec<u8>| -> Result<OutgoingHttp, MachineError> {
+                let shape = RequestShape::new(method, path, bytes)
+                    .map_err(|e| MachineError::Auth(auth_error_code(e)))?;
+                Ok(OutgoingHttp {
+                    method: shape.method,
+                    path: shape.path.clone(),
+                    body: {
+                        let limit =
+                            crate::protocol::max_body_len(crate::protocol::MSG_HTTP_REQUEST)
+                                .unwrap_or(0);
+                        SecretBuffer::from_vec(shape.body_bytes().to_vec(), limit)
+                            .map_err(|_| MachineError::OutgoingBodyTooLarge)?
+                    },
+                })
+            };
         let versions = || {
             Cow::Owned(SupportedVersions {
                 versions: BTreeSet::from([MatrixVersion::V1_19]),
@@ -521,12 +681,21 @@ impl CoreMachine {
             AnyOutgoingRequest::KeysQuery(req) => {
                 let timeout_ms: Option<u64> = req.timeout.map(|d| d.as_millis() as u64);
                 let mut obj = serde_json::Map::new();
-                obj.insert("device_keys".into(), serde_json::to_value(&req.device_keys).map_err(|_| MachineError::Serialization("keys_query"))?);
+                obj.insert(
+                    "device_keys".into(),
+                    serde_json::to_value(&req.device_keys)
+                        .map_err(|_| MachineError::Serialization("keys_query"))?,
+                );
                 if let Some(ms) = timeout_ms {
                     obj.insert("timeout".into(), Value::from(ms));
                 }
-                let bytes = serde_json::to_vec(&Value::Object(obj)).map_err(|_| MachineError::Serialization("keys_query"))?;
-                wrap(METHOD_POST, "/_matrix/client/v3/keys/query".to_string(), bytes)
+                let bytes = serde_json::to_vec(&Value::Object(obj))
+                    .map_err(|_| MachineError::Serialization("keys_query"))?;
+                wrap(
+                    METHOD_POST,
+                    "/_matrix/client/v3/keys/query".to_string(),
+                    bytes,
+                )
             }
             AnyOutgoingRequest::KeysClaim(req) => {
                 let http = req
@@ -585,7 +754,11 @@ impl CoreMachine {
     /// `authorized()` before building a real request and call
     /// `mark_request_as_sent` with the matching request id.
     pub async fn outgoing_requests(&self) -> Result<Vec<(String, OutgoingHttp)>, MachineError> {
-        let outgoing = self.machine.outgoing_requests().await.map_err(|_| MachineError::Store("outgoing"))?;
+        let outgoing = self
+            .machine
+            .outgoing_requests()
+            .await
+            .map_err(|_| MachineError::Store("outgoing"))?;
         if outgoing.len() > MAX_INFLIGHT_REQUESTS {
             return Err(MachineError::OutgoingTooMany);
         }
@@ -620,7 +793,8 @@ impl CoreMachine {
             .get_device(user_id, device_id, None)
             .await
             .map_err(|_| MachineError::Store("get_device"))?;
-        Ok(dev.map(|d| crate::trust::classify_device(d.is_verified(), d.is_cross_signed_by_owner())))
+        Ok(dev
+            .map(|d| crate::trust::classify_device(d.is_verified(), d.is_cross_signed_by_owner())))
     }
 
     /// Persist a local trust decision for a device in the encrypted crypto
@@ -649,7 +823,11 @@ impl CoreMachine {
     /// machine's own public identity key. Also verifies that a tampered
     /// message is rejected. Returns `(verified_ok, tampered_rejected)` only.
     pub async fn sign_verify_selftest(&self, message: &str) -> Result<(bool, bool), MachineError> {
-        let signatures = self.machine.sign(message).await.map_err(|_| MachineError::Store("sign"))?;
+        let signatures = self
+            .machine
+            .sign(message)
+            .await
+            .map_err(|_| MachineError::Store("sign"))?;
         let keys = self.machine.identity_keys();
         let map = signatures
             .get(self.machine.user_id())
@@ -684,7 +862,11 @@ impl CoreMachine {
     /// Used by the in-memory roundtrip: upload response carries the count of
     /// keys we just uploaded; keys/claim response carries a claimed one-time
     /// key; to-device response is empty.
-    pub async fn mark_upload_sent(&self, request_id: &str, uploaded_keys: usize) -> Result<(), MachineError> {
+    pub async fn mark_upload_sent(
+        &self,
+        request_id: &str,
+        uploaded_keys: usize,
+    ) -> Result<(), MachineError> {
         let count = UInt::from(uploaded_keys as u32);
         let resp = upload_keys::v3::Response::new(BTreeMap::from([(
             OneTimeKeyAlgorithm::SignedCurve25519,
@@ -760,18 +942,29 @@ async fn find_keys_upload(
     ),
     MachineError,
 > {
-    let outgoing = machine.outgoing_requests().await.map_err(|_| MachineError::Store("outgoing"))?;
+    let outgoing = machine
+        .outgoing_requests()
+        .await
+        .map_err(|_| MachineError::Store("outgoing"))?;
     let mut found = None;
     for req in outgoing {
         if let AnyOutgoingRequest::KeysUpload(upload) = req.request() {
-            let device_keys = upload.device_keys.clone().ok_or(MachineError::MissingDeviceKeys)?;
+            let device_keys = upload
+                .device_keys
+                .clone()
+                .ok_or(MachineError::MissingDeviceKeys)?;
             let otk = upload
                 .one_time_keys
                 .iter()
                 .next()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .ok_or(MachineError::MissingOneTimeKey)?;
-            found = Some((req.request_id().to_string(), upload.one_time_keys.len(), device_keys, otk));
+            found = Some((
+                req.request_id().to_string(),
+                upload.one_time_keys.len(),
+                device_keys,
+                otk,
+            ));
             break;
         }
     }
@@ -832,17 +1025,13 @@ async fn deliver_to_device(
     Ok(delivered)
 }
 
-/// Full in-memory exchange between two `CoreMachine`s: key uploads, device
-/// key exchange, one-time-key claim, Olm session, Megolm room key share,
-/// room encryption, decryption and plaintext comparison. Only booleans and
-/// counts are returned; the canary plaintext is never formatted into an error
-/// or report.
-pub async fn in_memory_roundtrip(
+/// Test-harness key exchange between two in-memory machines: one-time keys,
+/// device-key query responses, and a one-time-key claim so Alice has an Olm
+/// session with Bob's device. Returns the total one-time keys created.
+async fn in_memory_peer_key_exchange(
     alice: &CoreMachine,
     bob: &CoreMachine,
-    room_id: &RoomId,
-    canary: &SecretString,
-) -> Result<RoundtripReport, MachineError> {
+) -> Result<usize, MachineError> {
     let alice_otks = alice.create_one_time_keys().await?;
     let bob_otks = bob.create_one_time_keys().await?;
     if alice_otks == 0 || bob_otks == 0 {
@@ -854,8 +1043,11 @@ pub async fn in_memory_roundtrip(
     let (bob_upload_id, bob_upload_count, bob_device_keys, (bob_otk_id, bob_otk)) =
         find_keys_upload(&bob.machine).await?;
 
-    alice.mark_upload_sent(&alice_upload_id, alice_upload_count).await?;
-    bob.mark_upload_sent(&bob_upload_id, bob_upload_count).await?;
+    alice
+        .mark_upload_sent(&alice_upload_id, alice_upload_count)
+        .await?;
+    bob.mark_upload_sent(&bob_upload_id, bob_upload_count)
+        .await?;
 
     // Exchange device keys through `/keys/query` responses.
     let mut bob_kq = get_keys::v3::Response::new();
@@ -884,14 +1076,42 @@ pub async fn in_memory_roundtrip(
     )]);
     let claim_resp =
         claim_keys::v3::Response::new(BTreeMap::from([(bob.user_id().to_owned(), one_time_keys)]));
-    alice.mark_keys_claim_sent(claim_id.as_ref(), &claim_resp).await?;
+    alice
+        .mark_keys_claim_sent(claim_id.as_ref(), &claim_resp)
+        .await?;
 
-    // Share the Megolm room key to bob via Olm to-device messages.
+    Ok(alice_otks + bob_otks)
+}
+
+/// Full in-memory exchange between two `CoreMachine`s: key uploads, device
+/// key exchange, one-time-key claim, Olm session, Megolm room key share,
+/// room encryption, decryption and plaintext comparison. Only booleans and
+/// counts are returned; the canary plaintext is never formatted into an error
+/// or report.
+pub async fn in_memory_roundtrip(
+    alice: &CoreMachine,
+    bob: &CoreMachine,
+    room_id: &RoomId,
+    canary: &SecretString,
+) -> Result<RoundtripReport, MachineError> {
+    let one_time_keys_created = in_memory_peer_key_exchange(alice, bob).await?;
+
+    // Test harness: explicitly mark Bob's device as verified (equivalent to a
+    // completed SAS confirmation). Production only trusts devices through the
+    // explicit verification path; room-key sharing is verified-only.
+    if !alice
+        .set_device_locally_verified(bob.user_id(), bob.device_id())
+        .await?
+    {
+        return Err(MachineError::Roundtrip("peer device missing"));
+    }
+
+    // Share the Megolm room key to the verified peer via Olm to-device
+    // messages under the verified-only distribution policy.
+    let recipients = [bob.user_id()];
     let to_device = alice
-        .machine
-        .share_room_key(room_id, std::iter::once(bob.user_id()), EncryptionSettings::default())
-        .await
-        .map_err(|_| MachineError::Crypto("share_room_key"))?;
+        .share_room_key_verified_only(room_id, &recipients)
+        .await?;
     let delivered = deliver_to_device(alice, bob, &to_device).await?;
     if delivered == 0 {
         return Err(MachineError::Roundtrip("no to-device room key delivered"));
@@ -909,11 +1129,7 @@ pub async fn in_memory_roundtrip(
         .encrypt_room_event(room_id, content)
         .await
         .map_err(|_| MachineError::Crypto("encrypt_room_event"))?;
-    let encrypted_content_json = encrypted
-        .content
-        .json()
-        .get()
-        .to_owned();
+    let encrypted_content_json = encrypted.content.json().get().to_owned();
     let ciphertext_hides_plaintext = !encrypted_content_json.contains(canary.as_str());
 
     // Wrap the ciphertext as a room event and decrypt it on bob.
@@ -946,7 +1162,7 @@ pub async fn in_memory_roundtrip(
     let olm_roundtrip_ok = delivered > 0 && decrypted.encryption_info.session_id().is_some();
 
     Ok(RoundtripReport {
-        one_time_keys_created: alice_otks + bob_otks,
+        one_time_keys_created,
         to_device_requests: to_device.len(),
         to_device_events_delivered: delivered,
         plaintext_matches,
@@ -973,14 +1189,14 @@ pub struct RoundtripReport {
 /// shapes, performs an Olm/Megolm room-event roundtrip with `CP1_CANARY_BODY`,
 /// and wipes the canary buffer. Returns only non-secret booleans/counts.
 pub async fn in_memory_probe() -> Result<ProbeReport, MachineError> {
-    let alice_id = UserId::parse("@indigo-alice:test.invalid")
-        .map_err(|_| MachineError::Shape("user id"))?;
-    let bob_id = UserId::parse("@indigo-bob:test.invalid")
-        .map_err(|_| MachineError::Shape("user id"))?;
+    let alice_id =
+        UserId::parse("@indigo-alice:test.invalid").map_err(|_| MachineError::Shape("user id"))?;
+    let bob_id =
+        UserId::parse("@indigo-bob:test.invalid").map_err(|_| MachineError::Shape("user id"))?;
     let alice_device: OwnedDeviceId = "INDIGOALICE1".into();
     let bob_device: OwnedDeviceId = "INDIGOBOB2".into();
-    let room_id = RoomId::parse("!cp1probe:test.invalid")
-        .map_err(|_| MachineError::Shape("room id"))?;
+    let room_id =
+        RoomId::parse("!cp1probe:test.invalid").map_err(|_| MachineError::Shape("room id"))?;
 
     let alice = CoreMachine::new_in_memory(&alice_id, &alice_device).await?;
     let bob = CoreMachine::new_in_memory(&bob_id, &bob_device).await?;
@@ -988,7 +1204,8 @@ pub async fn in_memory_probe() -> Result<ProbeReport, MachineError> {
     let presence = alice.identity_presence();
     let identity_created = presence.ed25519_present && presence.curve25519_present;
 
-    let (sign_verified, tampered_rejected) = alice.sign_verify_selftest("indigo-cp1-sign-probe").await?;
+    let (sign_verified, tampered_rejected) =
+        alice.sign_verify_selftest("indigo-cp1-sign-probe").await?;
 
     let mut canary = SecretString::new(CP1_CANARY_BODY, MAX_SECRET_IN)
         .map_err(|_| MachineError::Shape("canary"))?;
@@ -1001,16 +1218,14 @@ pub async fn in_memory_probe() -> Result<ProbeReport, MachineError> {
     let outgoing_has_keys_upload = outgoing.iter().any(|(_, r)| {
         r.method == METHOD_POST && r.path == "/_matrix/client/v3/keys/upload" && r.body_len() > 0
     });
-    let outgoing_bounded = outgoing.iter().all(|(_, r)| {
-        r.body_len() <= MAX_HTTP_REQUEST_BODY + 5 + MAX_PATH + 1024
-    });
+    let outgoing_bounded = outgoing
+        .iter()
+        .all(|(_, r)| r.body_len() <= MAX_HTTP_REQUEST_BODY + 5 + MAX_PATH + 1024);
 
     let roundtrip = in_memory_roundtrip(&alice, &bob, &room_id, &canary).await?;
 
     // Redaction check: Debug/Display of every wrapper must avoid the canary.
-    let debug_text = format!(
-        "{alice:?} {bob:?} {roundtrip:?} {outgoing:?} {canary} {canary:?}"
-    );
+    let debug_text = format!("{alice:?} {bob:?} {roundtrip:?} {outgoing:?} {canary} {canary:?}");
     let debug_redacted = !debug_text.contains(canary.as_str()) && debug_text.contains("redacted");
 
     let canary_zeroized = canary.wipe_and_check();
@@ -1071,7 +1286,10 @@ mod tests {
             let user = UserId::parse("@indigo-alice:test.invalid").unwrap();
             let device: OwnedDeviceId = "INDIGOALICE1".into();
             let m = CoreMachine::new_in_memory(&user, &device).await.unwrap();
-            let (ok, tampered) = m.sign_verify_selftest("indigo-cp1-sign-probe").await.unwrap();
+            let (ok, tampered) = m
+                .sign_verify_selftest("indigo-cp1-sign-probe")
+                .await
+                .unwrap();
             assert!(ok);
             assert!(tampered);
         });
@@ -1084,21 +1302,24 @@ mod tests {
             let bob_id = UserId::parse("@indigo-bob:test.invalid").unwrap();
             let alice_dev: OwnedDeviceId = "INDIGOALICE1".into();
             let bob_dev: OwnedDeviceId = "INDIGOBOB2".into();
-            let room = RoomId::parse("!cp4probe:test.invalid").unwrap();
-            let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev).await.unwrap();
+            let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev)
+                .await
+                .unwrap();
             let bob = CoreMachine::new_in_memory(&bob_id, &bob_dev).await.unwrap();
             // Before any key exchange no device is known/trusted.
             assert_eq!(alice.device_trust(&bob_id, &bob_dev).await.unwrap(), None);
             // Fresh in-memory machine has no cross-signing keys.
             assert!(!alice.cross_signing_summary().await.complete());
-            let mut canary = SecretString::new(CP1_CANARY_BODY, MAX_SECRET_IN).unwrap();
-            let _ = in_memory_roundtrip(&alice, &bob, &room, &canary).await.unwrap();
+            let _ = in_memory_peer_key_exchange(&alice, &bob).await.unwrap();
             // After key exchange bob's device is known on alice but is
             // UNVERIFIED with a clear warning (no auto-trust).
-            let trust = alice.device_trust(&bob_id, &bob_dev).await.unwrap().expect("bob device known");
+            let trust = alice
+                .device_trust(&bob_id, &bob_dev)
+                .await
+                .unwrap()
+                .expect("bob device known");
             assert_eq!(trust.level, crate::trust::TrustLevel::Unverified);
             assert!(trust.warning.is_some());
-            let _ = canary.wipe_and_check();
         });
     }
 
@@ -1108,9 +1329,14 @@ mod tests {
             let user = UserId::parse("@indigo-cp4:test.invalid").unwrap();
             let device: OwnedDeviceId = "INDIGOCP4001".into();
             let m = CoreMachine::new_in_memory(&user, &device).await.unwrap();
-            m.store_custom_string("indigo.cp4.next_batch", "s72595_4483_1934").await.unwrap();
+            m.store_custom_string("indigo.cp4.next_batch", "s72595_4483_1934")
+                .await
+                .unwrap();
             assert_eq!(
-                m.load_custom_string("indigo.cp4.next_batch").await.unwrap().as_deref(),
+                m.load_custom_string("indigo.cp4.next_batch")
+                    .await
+                    .unwrap()
+                    .as_deref(),
                 Some("s72595_4483_1934")
             );
             let mut body = br#"{"next_batch":"t2","to_device":{"events":[{"sender":"@alice:test.invalid","type":"m.dummy","content":{}}]},"device_lists":{"changed":["@alice:test.invalid"],"left":[]}}"#.to_vec();
@@ -1119,7 +1345,9 @@ mod tests {
             assert_eq!(outcome.to_device_processed, 1);
             // A changed device list makes the machine ask for /keys/query.
             let outgoing = m.outgoing_requests().await.unwrap();
-            assert!(outgoing.iter().any(|(_, r)| r.path == "/_matrix/client/v3/keys/query"));
+            assert!(outgoing
+                .iter()
+                .any(|(_, r)| r.path == "/_matrix/client/v3/keys/query"));
             let dbg = format!("{outcome:?} {parsed:?}");
             assert!(!dbg.contains("s72595_4483_1934"));
         });
@@ -1170,7 +1398,10 @@ mod tests {
             assert!(body.len() <= MAX_HTTP_REQUEST_BODY + 5 + MAX_PATH + 1024);
             let parsed: Value = serde_json::from_slice(body).unwrap();
             assert!(parsed.get("device_keys").is_some());
-            assert!(parsed.get("one_time_keys").and_then(|v| v.as_object()).is_some_and(|o| !o.is_empty()));
+            assert!(parsed
+                .get("one_time_keys")
+                .and_then(|v| v.as_object())
+                .is_some_and(|o| !o.is_empty()));
             // Debug of the outgoing wrapper shows only lengths/paths.
             let dbg = format!("{req:?}");
             assert!(dbg.contains("body_len"));
@@ -1179,7 +1410,12 @@ mod tests {
                 let _ = line;
             }
             // Key material from the body must not appear in Debug output.
-            if let Some(dk) = parsed.get("device_keys").and_then(|v| v.get("keys")).and_then(|v| v.get("ed25519")).and_then(|v| v.as_str()) {
+            if let Some(dk) = parsed
+                .get("device_keys")
+                .and_then(|v| v.get("keys"))
+                .and_then(|v| v.get("ed25519"))
+                .and_then(|v| v.as_str())
+            {
                 assert!(!dbg.contains(dk));
             }
         });
@@ -1203,9 +1439,14 @@ mod tests {
             let tok = AccessToken::parse("syt_cp2_shape_test_token").unwrap();
             let real = shape.authorized(RequestAuth::Bearer(&tok)).unwrap();
             let line = real.authorization_header_line().unwrap();
-            assert_eq!(line.as_str(), "Authorization: Bearer syt_cp2_shape_test_token");
+            assert_eq!(
+                line.as_str(),
+                "Authorization: Bearer syt_cp2_shape_test_token"
+            );
             assert!(!line.ends_with(' '));
-            assert!(!format!("{shape:?}").to_lowercase().contains("authorization"));
+            assert!(!format!("{shape:?}")
+                .to_lowercase()
+                .contains("authorization"));
             // Explicitly unauthenticated public request emits no header.
             let public = shape.authorized(RequestAuth::Unauthenticated).unwrap();
             assert!(public.authorization_header_line().is_none());
@@ -1232,10 +1473,14 @@ mod tests {
             let alice_dev: OwnedDeviceId = "INDIGOALICE1".into();
             let bob_dev: OwnedDeviceId = "INDIGOBOB2".into();
             let room = RoomId::parse("!cp1probe:test.invalid").unwrap();
-            let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev).await.unwrap();
+            let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev)
+                .await
+                .unwrap();
             let bob = CoreMachine::new_in_memory(&bob_id, &bob_dev).await.unwrap();
 
-            let report = in_memory_roundtrip(&alice, &bob, &room, &canary).await.unwrap();
+            let report = in_memory_roundtrip(&alice, &bob, &room, &canary)
+                .await
+                .unwrap();
             assert!(report.one_time_keys_created > 0);
             assert!(report.to_device_requests > 0);
             assert!(report.to_device_events_delivered > 0);
@@ -1275,6 +1520,296 @@ mod tests {
             for forbidden in ["ed25519_key", "curve25519_key", "signed_curve25519:"] {
                 assert!(!dbg.contains(forbidden));
             }
+        });
+    }
+
+    async fn peer_pair_after_key_exchange() -> (CoreMachine, CoreMachine) {
+        let alice_id = UserId::parse("@indigo-alice:test.invalid").unwrap();
+        let bob_id = UserId::parse("@indigo-bob:test.invalid").unwrap();
+        let alice_dev: OwnedDeviceId = "INDIGOALICE1".into();
+        let bob_dev: OwnedDeviceId = "INDIGOBOB2".into();
+        let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev)
+            .await
+            .unwrap();
+        let bob = CoreMachine::new_in_memory(&bob_id, &bob_dev).await.unwrap();
+        in_memory_peer_key_exchange(&alice, &bob).await.unwrap();
+        (alice, bob)
+    }
+
+    async fn encrypt_wrapped_for_test(
+        alice: &CoreMachine,
+        room: &RoomId,
+        text: &str,
+    ) -> (Raw<EncryptedEvent>, String) {
+        let (content, hides_plaintext) = alice.encrypt_room_content(room, text).await.unwrap();
+        assert!(hides_plaintext);
+        let session_id = content
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let event_json = json!({
+            "type": "m.room.encrypted",
+            "event_id": "$indigo-key-policy:test.invalid",
+            "sender": alice.user_id().as_str(),
+            "origin_server_ts": 1,
+            "room_id": room.as_str(),
+            "content": content,
+        });
+        let raw: Raw<EncryptedEvent> = serde_json::from_value(event_json).unwrap();
+        (raw, session_id)
+    }
+
+    async fn decrypt_body_for_test(
+        machine: &CoreMachine,
+        room: &RoomId,
+        raw: &Raw<EncryptedEvent>,
+    ) -> Result<String, MachineError> {
+        let settings = CoreMachine::decryption_settings();
+        let decrypted = machine
+            .machine
+            .decrypt_room_event(raw, room, &settings)
+            .await
+            .map_err(|_| MachineError::Crypto("decrypt_room_event"))?;
+        let value = serde_json::to_value(&decrypted.event)
+            .map_err(|_| MachineError::Serialization("decrypted_event"))?;
+        Ok(value
+            .get("content")
+            .and_then(|c| c.get("body"))
+            .and_then(|b| b.as_str())
+            .unwrap_or("")
+            .to_string())
+    }
+
+    #[test]
+    fn default_encryption_settings_enforce_only_trusted_devices() {
+        let settings = default_encryption_settings();
+        assert_eq!(
+            settings.sharing_strategy,
+            CollectStrategy::OnlyTrustedDevices
+        );
+        assert_ne!(settings.sharing_strategy, CollectStrategy::AllDevices);
+        // The vendored default is AllDevices; indigo-core must never use it
+        // directly for room-key sharing.
+        assert_eq!(
+            EncryptionSettings::default().sharing_strategy,
+            CollectStrategy::AllDevices
+        );
+    }
+
+    #[test]
+    fn unverified_peer_does_not_receive_room_key_or_decrypt() {
+        block_on(async {
+            let room = RoomId::parse("!keypolicy1:test.invalid").unwrap();
+            let (alice, bob) = peer_pair_after_key_exchange().await;
+            let recipients = [bob.user_id()];
+            // Fails closed with a typed static error: no trusted recipient.
+            let err = alice
+                .share_room_key_verified_only(&room, &recipients)
+                .await
+                .unwrap_err();
+            assert_eq!(err, MachineError::RoomKeySharing("unverified_recipients"));
+            let unknown = UserId::parse("@indigo-unknown:test.invalid").unwrap();
+            let err = alice
+                .share_room_key_verified_only(&room, &[&unknown])
+                .await
+                .unwrap_err();
+            assert_eq!(err, MachineError::RoomKeySharing("no_trusted_recipients"));
+
+            // The library-level strict settings withhold the key: only
+            // withheld notices (never m.room.encrypted room-key shares) are
+            // produced for the unverified device.
+            let requests = alice
+                .machine
+                .share_room_key(
+                    &room,
+                    std::iter::once(bob.user_id()),
+                    default_encryption_settings(),
+                )
+                .await
+                .unwrap();
+            assert!(requests
+                .iter()
+                .all(|r| r.event_type.to_string() != "m.room.encrypted"));
+            let _ = deliver_to_device(&alice, &bob, &requests).await.unwrap();
+            for req in &requests {
+                alice
+                    .mark_to_device_sent(req.txn_id.as_ref())
+                    .await
+                    .unwrap();
+            }
+
+            let (raw, session_id) = encrypt_wrapped_for_test(&alice, &room, CP1_CANARY_BODY).await;
+            assert!(!session_id.is_empty());
+            // Bob has no inbound session key and cannot decrypt the event.
+            assert!(bob
+                .machine
+                .store()
+                .get_inbound_group_session(&room, &session_id)
+                .await
+                .unwrap()
+                .is_none());
+            let err = decrypt_body_for_test(&bob, &room, &raw).await.unwrap_err();
+            assert_eq!(err, MachineError::Crypto("decrypt_room_event"));
+        });
+    }
+
+    #[test]
+    fn encrypt_without_usable_outbound_session_returns_static_error() {
+        block_on(async {
+            let alice_id = UserId::parse("@indigo-alice:test.invalid").unwrap();
+            let alice_dev: OwnedDeviceId = "INDIGOALICE1".into();
+            let room = RoomId::parse("!keypolicy-nosession:test.invalid").unwrap();
+            let alice = CoreMachine::new_in_memory(&alice_id, &alice_dev)
+                .await
+                .unwrap();
+            let err = alice
+                .encrypt_room_content(&room, "probe")
+                .await
+                .unwrap_err();
+            assert_eq!(err, MachineError::RoomKeySharing("no_outbound_session"));
+            let err = alice
+                .encrypt_probe_message(&room, "probe")
+                .await
+                .unwrap_err();
+            assert_eq!(err, MachineError::RoomKeySharing("no_outbound_session"));
+        });
+    }
+
+    #[test]
+    fn verified_peer_receives_room_key_and_decrypts() {
+        block_on(async {
+            let room = RoomId::parse("!keypolicy2:test.invalid").unwrap();
+            let (alice, bob) = peer_pair_after_key_exchange().await;
+            let trust = alice
+                .device_trust(bob.user_id(), bob.device_id())
+                .await
+                .unwrap()
+                .expect("bob device known");
+            assert_eq!(trust.level, crate::trust::TrustLevel::Unverified);
+            // Explicit verification/trust (same explicit path as SAS confirm).
+            assert!(alice
+                .set_device_locally_verified(bob.user_id(), bob.device_id())
+                .await
+                .unwrap());
+            let trust = alice
+                .device_trust(bob.user_id(), bob.device_id())
+                .await
+                .unwrap()
+                .expect("bob device known");
+            assert_eq!(trust.level, crate::trust::TrustLevel::Verified);
+
+            let recipients = [bob.user_id()];
+            let requests = alice
+                .share_room_key_verified_only(&room, &recipients)
+                .await
+                .unwrap();
+            assert!(requests
+                .iter()
+                .any(|r| r.event_type.to_string() == "m.room.encrypted"));
+            let delivered = deliver_to_device(&alice, &bob, &requests).await.unwrap();
+            assert!(delivered > 0);
+            for req in &requests {
+                alice
+                    .mark_to_device_sent(req.txn_id.as_ref())
+                    .await
+                    .unwrap();
+            }
+
+            let (raw, session_id) = encrypt_wrapped_for_test(&alice, &room, CP1_CANARY_BODY).await;
+            assert!(bob
+                .machine
+                .store()
+                .get_inbound_group_session(&room, &session_id)
+                .await
+                .unwrap()
+                .is_some());
+            let body = decrypt_body_for_test(&bob, &room, &raw).await.unwrap();
+            assert_eq!(body, CP1_CANARY_BODY);
+        });
+    }
+
+    #[test]
+    fn untrusted_previously_verified_peer_stops_receiving_room_keys() {
+        block_on(async {
+            let room = RoomId::parse("!keypolicy3:test.invalid").unwrap();
+            let (alice, bob) = peer_pair_after_key_exchange().await;
+            assert!(alice
+                .set_device_locally_verified(bob.user_id(), bob.device_id())
+                .await
+                .unwrap());
+            let recipients = [bob.user_id()];
+            let requests = alice
+                .share_room_key_verified_only(&room, &recipients)
+                .await
+                .unwrap();
+            assert!(requests
+                .iter()
+                .any(|r| r.event_type.to_string() == "m.room.encrypted"));
+            deliver_to_device(&alice, &bob, &requests).await.unwrap();
+            for req in &requests {
+                alice
+                    .mark_to_device_sent(req.txn_id.as_ref())
+                    .await
+                    .unwrap();
+            }
+            let (raw1, sid1) = encrypt_wrapped_for_test(&alice, &room, CP1_CANARY_BODY).await;
+            assert_eq!(
+                decrypt_body_for_test(&bob, &room, &raw1).await.unwrap(),
+                CP1_CANARY_BODY
+            );
+
+            // Revoke/untrust the previously verified device.
+            let bob_device = alice
+                .machine
+                .get_device(bob.user_id(), bob.device_id(), None)
+                .await
+                .unwrap()
+                .expect("bob device known");
+            bob_device.set_local_trust(LocalTrust::Unset).await.unwrap();
+            let trust = alice
+                .device_trust(bob.user_id(), bob.device_id())
+                .await
+                .unwrap()
+                .expect("bob device known");
+            assert_eq!(trust.level, crate::trust::TrustLevel::Unverified);
+
+            // Subsequent shares fail closed with a typed static error.
+            let err = alice
+                .share_room_key_verified_only(&room, &recipients)
+                .await
+                .unwrap_err();
+            assert_eq!(err, MachineError::RoomKeySharing("unverified_recipients"));
+            let requests = alice
+                .machine
+                .share_room_key(
+                    &room,
+                    std::iter::once(bob.user_id()),
+                    default_encryption_settings(),
+                )
+                .await
+                .unwrap();
+            assert!(requests
+                .iter()
+                .all(|r| r.event_type.to_string() != "m.room.encrypted"));
+
+            // The room key rotates after the recipient becomes untrusted and
+            // the new key is never delivered to the untrusted device.
+            alice.ensure_outbound_group_session(&room).await.unwrap();
+            let (raw2, sid2) = encrypt_wrapped_for_test(&alice, &room, CP1_CANARY_BODY).await;
+            assert_ne!(
+                sid1, sid2,
+                "session rotates after a recipient becomes untrusted"
+            );
+            assert!(bob
+                .machine
+                .store()
+                .get_inbound_group_session(&room, &sid2)
+                .await
+                .unwrap()
+                .is_none());
+            let err = decrypt_body_for_test(&bob, &room, &raw2).await.unwrap_err();
+            assert_eq!(err, MachineError::Crypto("decrypt_room_event"));
         });
     }
 }
