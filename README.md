@@ -26,7 +26,7 @@ and residual limits.
 
 ## Demo
 
-<!-- Drag and drop demo.mp4 here in the GitHub web editor to upload it and insert the inline video player. -->
+[![Watch the Indigo Explanation video on Vimeo](https://vumbnail.com/1258045596.jpg)](https://vimeo.com/1258045596)
 
 ## Architecture
 
