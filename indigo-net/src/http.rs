@@ -3,6 +3,8 @@
 //! is reported for logging only and is never followed or re-resolved.
 #![forbid(unsafe_code)]
 use std::fmt;
+use std::io::{ErrorKind, Read};
+use std::time::Instant;
 
 use zeroize::Zeroizing;
 
@@ -15,7 +17,7 @@ pub enum HttpError {
     NoStatusLine,
     StatusLineNotUtf8,
     BadStatusLine,
-    UnexpectedVersion(String),
+    UnexpectedVersion,
     Redirect {
         status: u16,
         location: Option<String>,
@@ -24,19 +26,53 @@ pub enum HttpError {
         len: usize,
         max: usize,
     },
+    BadHeader,
+    HeaderName,
     BadContentLength,
+    DuplicateContentLength,
+    BadTransferEncoding,
+    TransferEncodingWithContentLength,
     BadChunked,
+    UnexpectedEof,
+    Timeout,
+    ReadFailed,
+}
+
+impl HttpError {
+    /// Stable non-secret error code.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HttpError::TooLarge(_) => "http_too_large",
+            HttpError::NoHeaderTerminator => "http_no_header_terminator",
+            HttpError::NoStatusLine => "http_no_status_line",
+            HttpError::StatusLineNotUtf8 => "http_status_not_utf8",
+            HttpError::BadStatusLine => "http_bad_status_line",
+            HttpError::UnexpectedVersion => "http_unexpected_version",
+            HttpError::Redirect { .. } => "http_redirect_refused",
+            HttpError::BodyTooLarge { .. } => "http_body_too_large",
+            HttpError::BadHeader => "http_bad_header",
+            HttpError::HeaderName => "http_header_name",
+            HttpError::BadContentLength => "http_bad_content_length",
+            HttpError::DuplicateContentLength => "http_duplicate_content_length",
+            HttpError::BadTransferEncoding => "http_bad_transfer_encoding",
+            HttpError::TransferEncodingWithContentLength => "http_te_with_content_length",
+            HttpError::BadChunked => "http_bad_chunked",
+            HttpError::UnexpectedEof => "http_tls_unexpected_eof",
+            HttpError::Timeout => "http_timeout",
+            HttpError::ReadFailed => "http_read_failed",
+        }
+    }
 }
 
 impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            HttpError::TooLarge(n) => write!(f, "response exceeds 128 KiB cap (len={n})"),
+            HttpError::TooLarge(n) => write!(f, "response exceeds cap (len={n})"),
             HttpError::NoHeaderTerminator => write!(f, "no HTTP header terminator"),
             HttpError::NoStatusLine => write!(f, "no HTTP status line"),
             HttpError::StatusLineNotUtf8 => write!(f, "status line not UTF-8"),
             HttpError::BadStatusLine => write!(f, "bad HTTP status line"),
-            HttpError::UnexpectedVersion(v) => write!(f, "unexpected HTTP version {v}"),
+            HttpError::UnexpectedVersion => write!(f, "unexpected HTTP version"),
             HttpError::Redirect { status, location } => match location {
                 Some(l) => write!(f, "redirect refused status={status} location={l}"),
                 None => write!(f, "redirect refused status={status}"),
@@ -44,8 +80,27 @@ impl fmt::Display for HttpError {
             HttpError::BodyTooLarge { len, max } => {
                 write!(f, "body length {len} exceeds cap {max}")
             }
-            HttpError::BadContentLength => write!(f, "malformed or short Content-Length body"),
+            HttpError::BadHeader => write!(f, "malformed HTTP header"),
+            HttpError::HeaderName => write!(f, "invalid HTTP header name"),
+            HttpError::BadContentLength => {
+                write!(f, "malformed or incomplete Content-Length body")
+            }
+            HttpError::DuplicateContentLength => write!(f, "duplicate Content-Length header"),
+            HttpError::BadTransferEncoding => {
+                write!(f, "malformed or unsupported Transfer-Encoding")
+            }
+            HttpError::TransferEncodingWithContentLength => {
+                write!(f, "Transfer-Encoding with Content-Length is not allowed")
+            }
             HttpError::BadChunked => write!(f, "malformed chunked response body"),
+            HttpError::UnexpectedEof => {
+                write!(
+                    f,
+                    "TLS connection closed without close_notify before body framing completed"
+                )
+            }
+            HttpError::Timeout => write!(f, "response deadline exceeded"),
+            HttpError::ReadFailed => write!(f, "response read failed"),
         }
     }
 }
@@ -54,6 +109,7 @@ impl fmt::Display for HttpError {
 pub struct HttpResponse {
     pub status: u16,
     pub location: Option<String>,
+    pub content_type: Option<String>,
     /// Decoded response body; wiped on Drop.
     pub body: Zeroizing<Vec<u8>>,
 }
@@ -101,57 +157,184 @@ pub fn parse_request_body(body: &[u8]) -> Result<ParsedHttpRequest, &'static str
     })
 }
 
-/// Parse a complete raw HTTP/1.x response. `max_body` bounds the decoded body;
-/// the raw response is bounded by [`MAX_HTTP_RESPONSE`]. Any 3xx status is a
-/// redirect error, never followed.
+/// Read a bounded HTTP response from `reader` until EOF, distinguishing a
+/// clean EOF (`Ok(0)`, e.g. TLS close_notify) from an unexpected transport EOF
+/// (`UnexpectedEof`, e.g. TCP closed without TLS close_notify), then parse it
+/// with the strict response parser. Timeouts and other I/O errors map to
+/// static `HttpError` codes; no raw response bytes are ever logged.
+pub fn read_and_parse_response<R: Read>(
+    reader: &mut R,
+    max_raw: usize,
+    max_body: usize,
+    deadline: Instant,
+) -> Result<HttpResponse, HttpError> {
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    let eof_clean;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(HttpError::Timeout);
+        }
+        match reader.read(&mut buf[..]) {
+            Ok(0) => {
+                eof_clean = true;
+                break;
+            }
+            Ok(n) => {
+                let new_len = raw
+                    .len()
+                    .checked_add(n)
+                    .ok_or(HttpError::TooLarge(usize::MAX))?;
+                if new_len > max_raw {
+                    return Err(HttpError::TooLarge(new_len));
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                eof_clean = false;
+                break;
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(HttpError::Timeout);
+            }
+            Err(_) => return Err(HttpError::ReadFailed),
+        }
+    }
+    parse_response_bounded(raw.as_slice(), max_raw, max_body, eof_clean)
+}
+
+/// Parse a complete raw HTTP/1.x response (assuming a clean transport EOF).
+/// `max_body` bounds the decoded body; the raw response is bounded by
+/// [`MAX_HTTP_RESPONSE`]. Any 3xx status is a redirect error, never followed.
 pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpError> {
-    if raw.len() > MAX_HTTP_RESPONSE {
+    parse_response_bounded(raw, MAX_HTTP_RESPONSE, max_body, true)
+}
+
+/// Parse a raw HTTP/1.x response with an explicit transport EOF flag.
+/// `eof_clean == false` means the underlying TLS stream ended without
+/// close_notify: close-delimited responses fail closed with
+/// [`HttpError::UnexpectedEof`], while Content-Length / chunked responses are
+/// still accepted only when their own framing is complete and exact.
+pub fn parse_response_with_eof(
+    raw: &[u8],
+    max_body: usize,
+    eof_clean: bool,
+) -> Result<HttpResponse, HttpError> {
+    parse_response_bounded(raw, MAX_HTTP_RESPONSE, max_body, eof_clean)
+}
+
+pub fn parse_response_bounded(
+    raw: &[u8],
+    max_raw: usize,
+    max_body: usize,
+    eof_clean: bool,
+) -> Result<HttpResponse, HttpError> {
+    if raw.len() > max_raw {
         return Err(HttpError::TooLarge(raw.len()));
+    }
+    if raw.is_empty() && !eof_clean {
+        return Err(HttpError::UnexpectedEof);
     }
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(HttpError::NoHeaderTerminator)?;
     let header_block = &raw[..header_end];
-    let line_end = header_block
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .unwrap_or(header_block.len());
-    let line =
-        std::str::from_utf8(&header_block[..line_end]).map_err(|_| HttpError::StatusLineNotUtf8)?;
-    let mut parts = line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    let status = parts
-        .next()
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or(HttpError::BadStatusLine)?;
-    if !proto.starts_with("HTTP/1.") {
-        return Err(HttpError::UnexpectedVersion(proto.to_string()));
+    if header_block.is_empty() {
+        return Err(HttpError::NoStatusLine);
     }
-    // Collect Location (diagnostics only), Content-Length and chunked
-    // transfer-encoding from the headers (case-insensitive).
+    let mut lines = header_block.split(|&b| b == b'\n').peekable();
+    let first_raw = lines.next().ok_or(HttpError::NoStatusLine)?;
+    if lines.peek().is_some() && !first_raw.ends_with(b"\r") {
+        return Err(HttpError::BadStatusLine);
+    }
+    let status_line = first_raw.strip_suffix(b"\r").unwrap_or(first_raw);
+    if status_line.contains(&b'\r') {
+        return Err(HttpError::BadStatusLine);
+    }
+    let status_line = std::str::from_utf8(status_line).map_err(|_| HttpError::StatusLineNotUtf8)?;
+    if status_line
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(HttpError::BadStatusLine);
+    }
+    let (proto, rest) = status_line
+        .split_once(' ')
+        .ok_or(HttpError::BadStatusLine)?;
+    if proto != "HTTP/1.1" && proto != "HTTP/1.0" {
+        return Err(HttpError::UnexpectedVersion);
+    }
+    let code_str = match rest.split_once(' ') {
+        Some((code, _reason)) => code,
+        None => rest,
+    };
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(HttpError::BadStatusLine);
+    }
+    let status: u16 = code_str.parse().map_err(|_| HttpError::BadStatusLine)?;
+    if status < 100 {
+        return Err(HttpError::BadStatusLine);
+    }
+
     let mut location = None;
+    let mut content_type = None;
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
-    if line_end < header_block.len() {
-        for hline in header_block[line_end + 2..].split(|&b| b == b'\n') {
-            let hline = hline.strip_suffix(b"\r").unwrap_or(hline);
-            let Ok(hs) = std::str::from_utf8(hline) else {
-                continue;
-            };
-            if let Some((name, value)) = hs.split_once(':') {
-                let name = name.trim();
-                if name.eq_ignore_ascii_case("location") {
-                    location = Some(value.trim().to_string());
-                } else if name.eq_ignore_ascii_case("content-length") {
-                    content_length = value.trim().parse::<usize>().ok();
-                } else if name.eq_ignore_ascii_case("transfer-encoding")
-                    && value.to_ascii_lowercase().contains("chunked")
-                {
-                    chunked = true;
-                }
-            }
+    while let Some(raw_line) = lines.next() {
+        let last = lines.peek().is_none();
+        let line = match raw_line.strip_suffix(b"\r") {
+            Some(line) => line,
+            None if last => raw_line,
+            None => return Err(HttpError::BadHeader),
+        };
+        if line.is_empty() || line.contains(&b'\r') {
+            return Err(HttpError::BadHeader);
         }
+        let colon = line
+            .iter()
+            .position(|&b| b == b':')
+            .ok_or(HttpError::BadHeader)?;
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_token(b)) {
+            return Err(HttpError::HeaderName);
+        }
+        let value = trim_ows(&line[colon + 1..]);
+        if value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+            return Err(HttpError::BadHeader);
+        }
+        if name.eq_ignore_ascii_case(b"location") {
+            if location.is_none() {
+                let value = std::str::from_utf8(value).map_err(|_| HttpError::BadHeader)?;
+                location = Some(value.to_string());
+            }
+        } else if name.eq_ignore_ascii_case(b"content-type") {
+            if content_type.is_none() {
+                let value = std::str::from_utf8(value).map_err(|_| HttpError::BadHeader)?;
+                content_type = Some(value.to_string());
+            }
+        } else if name.eq_ignore_ascii_case(b"content-length") {
+            if content_length.is_some() {
+                return Err(HttpError::DuplicateContentLength);
+            }
+            if value.is_empty() || !value.iter().all(|b| b.is_ascii_digit()) {
+                return Err(HttpError::BadContentLength);
+            }
+            let text = std::str::from_utf8(value).map_err(|_| HttpError::BadContentLength)?;
+            let parsed = text
+                .parse::<usize>()
+                .map_err(|_| HttpError::BadContentLength)?;
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                return Err(HttpError::BadTransferEncoding);
+            }
+            chunked = true;
+        }
+    }
+    if chunked && content_length.is_some() {
+        return Err(HttpError::TransferEncodingWithContentLength);
     }
     if (300..400).contains(&status) {
         // Never follow: report the redirect so the caller can fail closed.
@@ -159,15 +342,33 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
     }
     let raw_body = &raw[header_end + 4..];
     let decoded: Zeroizing<Vec<u8>> = if chunked {
+        if raw_body.is_empty() && !eof_clean {
+            return Err(HttpError::UnexpectedEof);
+        }
         decode_chunked(raw_body, max_body)?
     } else if let Some(cl) = content_length {
-        if raw_body.len() < cl {
+        if raw_body.len() != cl {
             return Err(HttpError::BadContentLength);
         }
+        if cl > max_body {
+            return Err(HttpError::BodyTooLarge {
+                len: cl,
+                max: max_body,
+            });
+        }
         let mut out = Zeroizing::new(Vec::with_capacity(cl));
-        out.extend_from_slice(&raw_body[..cl]);
+        out.extend_from_slice(raw_body);
         out
     } else {
+        if !eof_clean {
+            return Err(HttpError::UnexpectedEof);
+        }
+        if raw_body.len() > max_body {
+            return Err(HttpError::BodyTooLarge {
+                len: raw_body.len(),
+                max: max_body,
+            });
+        }
         Zeroizing::new(raw_body.to_vec())
     };
     if decoded.len() > max_body {
@@ -179,46 +380,118 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
     Ok(HttpResponse {
         status,
         location,
+        content_type,
         body: decoded,
     })
 }
 
+fn is_token(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn trim_ows(mut v: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = v.split_first() {
+        if *first == b' ' || *first == b'\t' {
+            v = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = v.split_last() {
+        if *last == b' ' || *last == b'\t' {
+            v = rest;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn find_crlf(buf: &[u8], start: usize) -> Option<usize> {
+    if start > buf.len() {
+        return None;
+    }
+    buf[start..]
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .map(|i| start + i)
+}
+
 /// Decode a bounded `Transfer-Encoding: chunked` body (strict chunk syntax:
-/// hex size, CRLF, data, CRLF; a zero-size chunk ends the body; optional
-/// trailers are ignored). Never exceeds `max_body` bytes. The decoded buffer
-/// is zeroized on Drop.
+/// hex size, CRLF, data, CRLF; a zero-size chunk followed by optional trailer
+/// lines and the terminating CRLF ends the body). Never exceeds `max_body`
+/// bytes. The decoded buffer is zeroized on Drop.
 pub fn decode_chunked(body: &[u8], max_body: usize) -> Result<Zeroizing<Vec<u8>>, HttpError> {
     let mut out = Zeroizing::new(Vec::new());
     let mut pos = 0usize;
     loop {
-        let line_end = body[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .map(|i| pos + i)
-            .ok_or(HttpError::BadChunked)?;
-        let line = std::str::from_utf8(&body[pos..line_end]).map_err(|_| HttpError::BadChunked)?;
-        let hex = line.split(';').next().unwrap_or("").trim();
-        if hex.is_empty() || hex.len() > 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let line_end = find_crlf(body, pos).ok_or(HttpError::BadChunked)?;
+        let line = &body[pos..line_end];
+        if line.is_empty() || line.contains(&b'\r') || line.contains(&b'\n') || !line.is_ascii() {
             return Err(HttpError::BadChunked);
         }
-        let size = usize::from_str_radix(hex, 16).map_err(|_| HttpError::BadChunked)?;
-        pos = line_end + 2;
-        if size == 0 {
-            // Optionally consume trailers until the terminating empty line.
-            return Ok(out);
-        }
-        let Some(end) = pos.checked_add(size) else {
-            return Err(HttpError::BadChunked);
+        let hex = match line.iter().position(|&b| b == b';') {
+            Some(i) => &line[..i],
+            None => line,
         };
+        if hex.is_empty() || hex.len() > 16 || !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(HttpError::BadChunked);
+        }
+        let hex = std::str::from_utf8(hex).map_err(|_| HttpError::BadChunked)?;
+        let size = usize::from_str_radix(hex, 16).map_err(|_| HttpError::BadChunked)?;
+        pos = line_end
+            .checked_add(2)
+            .filter(|&p| p <= body.len())
+            .ok_or(HttpError::BadChunked)?;
+        if size == 0 {
+            // Require the terminating CRLF (with optional strict trailer
+            // headers) after the zero-size chunk line.
+            loop {
+                let trailer_end = find_crlf(body, pos).ok_or(HttpError::BadChunked)?;
+                let trailer = &body[pos..trailer_end];
+                if trailer.contains(&b'\r') || trailer.contains(&b'\n') {
+                    return Err(HttpError::BadChunked);
+                }
+                pos = trailer_end
+                    .checked_add(2)
+                    .filter(|&p| p <= body.len())
+                    .ok_or(HttpError::BadChunked)?;
+                if trailer.is_empty() {
+                    if pos != body.len() {
+                        return Err(HttpError::BadChunked);
+                    }
+                    return Ok(out);
+                }
+                if !trailer.contains(&b':') {
+                    return Err(HttpError::BadChunked);
+                }
+            }
+        }
+        let end = pos.checked_add(size).ok_or(HttpError::BadChunked)?;
         if end > body.len() {
             return Err(HttpError::BadChunked);
         }
-        let Some(new_len) = out.len().checked_add(size) else {
-            return Err(HttpError::BodyTooLarge {
-                len: usize::MAX,
-                max: max_body,
-            });
-        };
+        let new_len = out.len().checked_add(size).ok_or(HttpError::BodyTooLarge {
+            len: usize::MAX,
+            max: max_body,
+        })?;
         if new_len > max_body {
             return Err(HttpError::BodyTooLarge {
                 len: new_len,
@@ -227,13 +500,11 @@ pub fn decode_chunked(body: &[u8], max_body: usize) -> Result<Zeroizing<Vec<u8>>
         }
         out.extend_from_slice(&body[pos..end]);
         pos = end;
-        let crlf = pos
-            .checked_add(2)
-            .and_then(|crlf_end| body.get(pos..crlf_end));
-        if crlf != Some(b"\r\n".as_slice()) {
+        let crlf_end = pos.checked_add(2).ok_or(HttpError::BadChunked)?;
+        if body.get(pos..crlf_end) != Some(b"\r\n".as_slice()) {
             return Err(HttpError::BadChunked);
         }
-        pos += 2;
+        pos = crlf_end;
     }
 }
 
@@ -452,11 +723,15 @@ mod tests {
 
     #[test]
     fn handles_content_length_and_chunked_bodies() {
-        // Content-Length limits the body even when extra bytes trail the
-        // declared length.
-        let r = raw(200, "Content-Length: 2\r\n", "{}trailing");
+        // Content-Length must match the supplied body exactly.
+        let r = raw(200, "Content-Length: 2\r\n", "{}");
         let got = parse_response(&r, 64).unwrap();
         assert_eq!(got.body.as_slice(), b"{}");
+        let r = raw(200, "Content-Length: 2\r\n", "{}trailing");
+        assert_eq!(
+            parse_response(&r, 64).unwrap_err(),
+            HttpError::BadContentLength
+        );
         // Short Content-Length fails closed.
         let r = raw(200, "Content-Length: 10\r\n", "{}");
         assert_eq!(
@@ -579,10 +854,7 @@ mod tests {
             Err(HttpError::NoHeaderTerminator)
         );
         let r = b"NOTHTTP 200 OK\r\n\r\n".to_vec();
-        assert!(matches!(
-            parse_response(&r, 64),
-            Err(HttpError::UnexpectedVersion(_))
-        ));
+        assert_eq!(parse_response(&r, 64), Err(HttpError::UnexpectedVersion));
         let r = b"HTTP/1.1 abc OK\r\n\r\n".to_vec();
         assert_eq!(parse_response(&r, 64), Err(HttpError::BadStatusLine));
         let r = b"HTTP/1.1 200 \xff\r\n\r\n".to_vec();
@@ -646,5 +918,256 @@ mod tests {
         ] {
             assert!(parse_request_body(bad).is_err());
         }
+    }
+
+    #[test]
+    fn accepts_only_exact_http_versions_and_three_digit_status() {
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec(),
+            b"HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n".to_vec(),
+        ] {
+            assert_eq!(parse_response(&raw, 64).unwrap().status, 200);
+        }
+        for raw in [
+            b"HTTP/1.10 200 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1x 200 OK\r\n\r\n".to_vec(),
+            b"HTTP/2.0 200 OK\r\n\r\n".to_vec(),
+            b"HTTP/2 200 OK\r\n\r\n".to_vec(),
+            b"HTTP/1 200 OK\r\n\r\n".to_vec(),
+        ] {
+            assert_eq!(parse_response(&raw, 64), Err(HttpError::UnexpectedVersion));
+        }
+        for raw in [
+            b"HTTP/1.1 20 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 2000 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 20a OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 +20 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 099 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 000 OK\r\n\r\n".to_vec(),
+        ] {
+            assert_eq!(parse_response(&raw, 64), Err(HttpError::BadStatusLine));
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_or_conflicting_content_length() {
+        for headers in [
+            "Content-Length: 2\r\nContent-Length: 2\r\n",
+            "Content-Length: 2\r\nContent-Length: 3\r\n",
+            "content-length: 0\r\nContent-Length: 0\r\n",
+        ] {
+            let r = raw(200, headers, "{}");
+            assert_eq!(
+                parse_response(&r, 64),
+                Err(HttpError::DuplicateContentLength),
+                "{headers:?}"
+            );
+        }
+        for value in [
+            "",
+            "abc",
+            "-1",
+            "+2",
+            "2 2",
+            "2, 2",
+            "184467440737095516160",
+        ] {
+            let r = raw(200, &format!("Content-Length: {value}\r\n"), "{}");
+            assert_eq!(
+                parse_response(&r, 64),
+                Err(HttpError::BadContentLength),
+                "Content-Length={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_transfer_encoding_with_content_length_and_bad_te() {
+        for headers in [
+            "Transfer-Encoding: chunked\r\nContent-Length: 2\r\n",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
+            "transfer-encoding: CHUNKED\r\ncontent-length: 0\r\n",
+        ] {
+            let r = raw(200, headers, "{}");
+            assert_eq!(
+                parse_response(&r, 64),
+                Err(HttpError::TransferEncodingWithContentLength),
+                "{headers:?}"
+            );
+        }
+        for value in [
+            "gzip",
+            "identity",
+            "chunked, gzip",
+            "chunked\r\nTransfer-Encoding: chunked",
+        ] {
+            let r = raw(200, &format!("Transfer-Encoding: {value}\r\n"), "0\r\n\r\n");
+            assert!(
+                matches!(
+                    parse_response(&r, 64),
+                    Err(HttpError::BadTransferEncoding) | Err(HttpError::BadHeader)
+                ),
+                "Transfer-Encoding={value:?}"
+            );
+        }
+        let r = raw(200, "Transfer-Encoding: chunked\r\n", "0\r\n\r\n");
+        assert_eq!(parse_response(&r, 64).unwrap().body.as_slice(), b"");
+    }
+
+    #[test]
+    fn rejects_malformed_header_lines_and_injection() {
+        for raw in [
+            b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\n: value\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\n Bad: x\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nBad Name: x\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nX: a\nY: b\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nX: a\rY: b\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nX: a\x00b\r\n\r\n".to_vec(),
+        ] {
+            let err = parse_response(&raw, 64).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    HttpError::BadHeader | HttpError::HeaderName | HttpError::BadStatusLine
+                ),
+                "raw={:?} err={err:?}",
+                String::from_utf8_lossy(&raw)
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_requires_terminating_zero_chunk_and_crlf() {
+        for (body, ok) in [
+            ("0\r\n\r\n", true),
+            ("5\r\nhello\r\n0\r\n\r\n", true),
+            ("0\r\nX-Trailer: 1\r\n\r\n", true),
+            ("5\r\nhello\r\n0\r\n", false),
+            ("5\r\nhello\r\n0", false),
+            ("5\r\nhello\r\n", false),
+            ("0\r\n", false),
+            ("0\r\n\r\njunk", false),
+        ] {
+            let r = raw(200, "Transfer-Encoding: chunked\r\n", body);
+            let got = parse_response(&r, 64);
+            if ok {
+                assert!(got.is_ok(), "body={body:?} err={got:?}");
+            } else {
+                assert_eq!(got, Err(HttpError::BadChunked), "body={body:?}");
+            }
+        }
+    }
+
+    struct EofReader {
+        data: Vec<u8>,
+        pos: usize,
+        eof: Option<ErrorKind>,
+    }
+
+    impl Read for EofReader {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(out.len()).min(3);
+                out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            if let Some(kind) = self.eof.take() {
+                return Err(std::io::Error::new(kind, "simulated eof"));
+            }
+            Ok(0)
+        }
+    }
+
+    fn parse_from_reader(raw: &[u8], eof: Option<ErrorKind>) -> Result<HttpResponse, HttpError> {
+        let mut reader = EofReader {
+            data: raw.to_vec(),
+            pos: 0,
+            eof,
+        };
+        read_and_parse_response(
+            &mut reader,
+            MAX_HTTP_RESPONSE,
+            64 * 1024,
+            Instant::now() + std::time::Duration::from_secs(5),
+        )
+    }
+
+    #[test]
+    fn tls_unexpected_eof_without_close_notify_fails_closed() {
+        // Close-delimited response: only a clean close_notify ends it.
+        let close_delimited = b"HTTP/1.1 200 OK\r\n\r\npartial-close-body".to_vec();
+        assert_eq!(
+            parse_from_reader(&close_delimited, Some(ErrorKind::UnexpectedEof)),
+            Err(HttpError::UnexpectedEof)
+        );
+        assert_eq!(
+            parse_from_reader(&close_delimited, None)
+                .unwrap()
+                .body
+                .as_slice(),
+            b"partial-close-body"
+        );
+        assert_eq!(
+            parse_response_with_eof(&close_delimited, 64 * 1024, false),
+            Err(HttpError::UnexpectedEof)
+        );
+        assert!(parse_response_with_eof(&close_delimited, 64 * 1024, true).is_ok());
+
+        // Truncated Content-Length body fails closed on unexpected EOF.
+        let truncated_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".to_vec();
+        assert_eq!(
+            parse_from_reader(&truncated_cl, Some(ErrorKind::UnexpectedEof)),
+            Err(HttpError::BadContentLength)
+        );
+        assert_eq!(
+            parse_from_reader(&truncated_cl, None),
+            Err(HttpError::BadContentLength)
+        );
+
+        // Truncated chunked body (missing terminating zero chunk + CRLF).
+        let truncated_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n".to_vec();
+        assert_eq!(
+            parse_from_reader(&truncated_chunked, Some(ErrorKind::UnexpectedEof)),
+            Err(HttpError::BadChunked)
+        );
+        assert_eq!(
+            parse_from_reader(&truncated_chunked, None),
+            Err(HttpError::BadChunked)
+        );
+
+        // Complete framed bodies succeed even if the peer skipped close_notify.
+        let complete_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        assert_eq!(
+            parse_from_reader(&complete_cl, Some(ErrorKind::UnexpectedEof))
+                .unwrap()
+                .body
+                .as_slice(),
+            b"hello"
+        );
+        assert_eq!(
+            parse_from_reader(&complete_cl, None)
+                .unwrap()
+                .body
+                .as_slice(),
+            b"hello"
+        );
+        let complete_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec();
+        assert_eq!(
+            parse_from_reader(&complete_chunked, Some(ErrorKind::UnexpectedEof))
+                .unwrap()
+                .body
+                .as_slice(),
+            b"hello"
+        );
+        // Empty response with unclean EOF is a typed transport error.
+        assert_eq!(
+            parse_from_reader(b"", Some(ErrorKind::UnexpectedEof)),
+            Err(HttpError::UnexpectedEof)
+        );
     }
 }
