@@ -265,9 +265,8 @@ pub fn test_config(args: &[String]) {
                 "--canary" => canary = v,
                 "--room-name" => room_name = v,
                 _ => {
-                    timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
-                        arg_error(&format!("argument --timeout: invalid float value: '{v}'"))
-                    })
+                    timeout = tlshttp::parse_timeout(&v)
+                        .unwrap_or_else(|e| arg_error(&format!("argument --timeout: {e}")))
                 }
             }
             i += 1;

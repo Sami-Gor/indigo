@@ -78,8 +78,8 @@ fn is_debounced(state: &UiState, x: i32, y: i32, t_us: u64) -> bool {
     if let (Some(prev_t), Some((px, py))) = (state.last_tap_us, state.last_tap_pos) {
         let dt = t_us.saturating_sub(prev_t);
         dt < TAP_DEBOUNCE_US
-            && (x - px).abs() <= GHOST_RADIUS_PX
-            && (y - py).abs() <= GHOST_RADIUS_PX
+            && x.abs_diff(px) <= GHOST_RADIUS_PX as u32
+            && y.abs_diff(py) <= GHOST_RADIUS_PX as u32
     } else {
         false
     }
@@ -276,4 +276,32 @@ fn main() {
         }
     }
     println!("indigo-ui: exit reason=clean");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_tap(px: i32, py: i32, t_us: u64) -> UiState {
+        let mut state = UiState::new(fixture_view_model(0));
+        state.last_tap_us = Some(t_us);
+        state.last_tap_pos = Some((px, py));
+        state
+    }
+
+    #[test]
+    fn is_debounced_extreme_coordinates_do_not_overflow() {
+        let state = state_with_tap(i32::MIN, i32::MIN, 0);
+        assert!(!is_debounced(&state, i32::MAX, i32::MAX, 1));
+        assert!(!is_debounced(&state, i32::MAX, i32::MIN, 1));
+        assert!(!is_debounced(&state, i32::MIN, i32::MAX, 1));
+    }
+
+    #[test]
+    fn is_debounced_preserves_radius_and_time_window() {
+        let state = state_with_tap(100, 200, 1_000);
+        assert!(is_debounced(&state, 108, 208, 1_001));
+        assert!(!is_debounced(&state, 109, 200, 1_001));
+        assert!(!is_debounced(&state, 100, 200, 1_000 + TAP_DEBOUNCE_US));
+    }
 }

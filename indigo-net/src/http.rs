@@ -16,8 +16,14 @@ pub enum HttpError {
     StatusLineNotUtf8,
     BadStatusLine,
     UnexpectedVersion(String),
-    Redirect { status: u16, location: Option<String> },
-    BodyTooLarge { len: usize, max: usize },
+    Redirect {
+        status: u16,
+        location: Option<String>,
+    },
+    BodyTooLarge {
+        len: usize,
+        max: usize,
+    },
     BadContentLength,
     BadChunked,
 }
@@ -31,12 +37,10 @@ impl fmt::Display for HttpError {
             HttpError::StatusLineNotUtf8 => write!(f, "status line not UTF-8"),
             HttpError::BadStatusLine => write!(f, "bad HTTP status line"),
             HttpError::UnexpectedVersion(v) => write!(f, "unexpected HTTP version {v}"),
-            HttpError::Redirect { status, location } => {
-                match location {
-                    Some(l) => write!(f, "redirect refused status={status} location={l}"),
-                    None => write!(f, "redirect refused status={status}"),
-                }
-            }
+            HttpError::Redirect { status, location } => match location {
+                Some(l) => write!(f, "redirect refused status={status} location={l}"),
+                None => write!(f, "redirect refused status={status}"),
+            },
             HttpError::BodyTooLarge { len, max } => {
                 write!(f, "body length {len} exceeds cap {max}")
             }
@@ -74,7 +78,10 @@ pub fn parse_request_body(body: &[u8]) -> Result<ParsedHttpRequest, &'static str
     let method = body[0];
     let auth_len = u16::from_be_bytes([body[1], body[2]]) as usize;
     let path_len = u16::from_be_bytes([body[3], body[4]]) as usize;
-    if auth_len > crate::protocol::MAX_TOKEN || path_len == 0 || path_len > crate::protocol::MAX_PATH {
+    if auth_len > crate::protocol::MAX_TOKEN
+        || path_len == 0
+        || path_len > crate::protocol::MAX_PATH
+    {
         return Err("HTTP_REQUEST field length");
     }
     let fixed = 5 + auth_len + path_len;
@@ -86,7 +93,12 @@ pub fn parse_request_body(body: &[u8]) -> Result<ParsedHttpRequest, &'static str
         .to_string();
     let auth = Zeroizing::new(body[5 + path_len..fixed].to_vec());
     let payload = Zeroizing::new(body[fixed..].to_vec());
-    Ok(ParsedHttpRequest { method, path, auth, payload })
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        auth,
+        payload,
+    })
 }
 
 /// Parse a complete raw HTTP/1.x response. `max_body` bounds the decoded body;
@@ -105,7 +117,8 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
         .windows(2)
         .position(|w| w == b"\r\n")
         .unwrap_or(header_block.len());
-    let line = std::str::from_utf8(&header_block[..line_end]).map_err(|_| HttpError::StatusLineNotUtf8)?;
+    let line =
+        std::str::from_utf8(&header_block[..line_end]).map_err(|_| HttpError::StatusLineNotUtf8)?;
     let mut parts = line.split_whitespace();
     let proto = parts.next().unwrap_or("");
     let status = parts
@@ -123,7 +136,9 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
     if line_end < header_block.len() {
         for hline in header_block[line_end + 2..].split(|&b| b == b'\n') {
             let hline = hline.strip_suffix(b"\r").unwrap_or(hline);
-            let Ok(hs) = std::str::from_utf8(hline) else { continue };
+            let Ok(hs) = std::str::from_utf8(hline) else {
+                continue;
+            };
             if let Some((name, value)) = hs.split_once(':') {
                 let name = name.trim();
                 if name.eq_ignore_ascii_case("location") {
@@ -156,9 +171,16 @@ pub fn parse_response(raw: &[u8], max_body: usize) -> Result<HttpResponse, HttpE
         Zeroizing::new(raw_body.to_vec())
     };
     if decoded.len() > max_body {
-        return Err(HttpError::BodyTooLarge { len: decoded.len(), max: max_body });
+        return Err(HttpError::BodyTooLarge {
+            len: decoded.len(),
+            max: max_body,
+        });
     }
-    Ok(HttpResponse { status, location, body: decoded })
+    Ok(HttpResponse {
+        status,
+        location,
+        body: decoded,
+    })
 }
 
 /// Decode a bounded `Transfer-Encoding: chunked` body (strict chunk syntax:
@@ -185,15 +207,30 @@ pub fn decode_chunked(body: &[u8], max_body: usize) -> Result<Zeroizing<Vec<u8>>
             // Optionally consume trailers until the terminating empty line.
             return Ok(out);
         }
-        if pos + size > body.len() {
+        let Some(end) = pos.checked_add(size) else {
+            return Err(HttpError::BadChunked);
+        };
+        if end > body.len() {
             return Err(HttpError::BadChunked);
         }
-        if out.len() + size > max_body {
-            return Err(HttpError::BodyTooLarge { len: out.len() + size, max: max_body });
+        let Some(new_len) = out.len().checked_add(size) else {
+            return Err(HttpError::BodyTooLarge {
+                len: usize::MAX,
+                max: max_body,
+            });
+        };
+        if new_len > max_body {
+            return Err(HttpError::BodyTooLarge {
+                len: new_len,
+                max: max_body,
+            });
         }
-        out.extend_from_slice(&body[pos..pos + size]);
-        pos += size;
-        if body.get(pos..pos + 2) != Some(b"\r\n".as_slice()) {
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+        let crlf = pos
+            .checked_add(2)
+            .and_then(|crlf_end| body.get(pos..crlf_end));
+        if crlf != Some(b"\r\n".as_slice()) {
             return Err(HttpError::BadChunked);
         }
         pos += 2;
@@ -236,10 +273,7 @@ pub fn build_request_head(
     {
         return Err(RequestBuildError::BadPath);
     }
-    if host.is_empty()
-        || host.len() > 255
-        || !host.bytes().all(|b| (0x21..=0x7e).contains(&b))
-    {
+    if host.is_empty() || host.len() > 255 || !host.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(RequestBuildError::BadHost);
     }
     if body_len > 64 * 1024 {
@@ -251,7 +285,9 @@ pub fn build_request_head(
             if grant.len() > crate::protocol::MAX_TOKEN {
                 return Err(RequestBuildError::BadBearerToken);
             }
-            let token = grant.strip_prefix(b"Bearer ").ok_or(RequestBuildError::BadBearerToken)?;
+            let token = grant
+                .strip_prefix(b"Bearer ")
+                .ok_or(RequestBuildError::BadBearerToken)?;
             if token.is_empty() {
                 return Err(RequestBuildError::EmptyBearerToken);
             }
@@ -293,7 +329,8 @@ mod tests {
     #[test]
     fn request_head_rejects_empty_and_whitespace_bearer_tokens() {
         // Explicitly unauthenticated: no Authorization header at all.
-        let head = build_request_head("GET", "/_matrix/client/versions", "indigo.invalid", None, 0).unwrap();
+        let head = build_request_head("GET", "/_matrix/client/versions", "indigo.invalid", None, 0)
+            .unwrap();
         assert!(!head.contains("Authorization:"));
         assert!(head.starts_with("GET /_matrix/client/versions HTTP/1.1\r\n"));
         // Valid bearer grant: exact one header line, no CR/LF injection.
@@ -331,10 +368,18 @@ mod tests {
                 Some(bad),
                 2,
             );
-            assert!(err.is_err(), "must reject Authorization grant {:?}", String::from_utf8_lossy(bad));
+            assert!(
+                err.is_err(),
+                "must reject Authorization grant {:?}",
+                String::from_utf8_lossy(bad)
+            );
             match err {
-                Err(RequestBuildError::EmptyBearerToken) | Err(RequestBuildError::BadBearerToken) => {}
-                other => panic!("unexpected result for {:?}: {other:?}", String::from_utf8_lossy(bad)),
+                Err(RequestBuildError::EmptyBearerToken)
+                | Err(RequestBuildError::BadBearerToken) => {}
+                other => panic!(
+                    "unexpected result for {:?}: {other:?}",
+                    String::from_utf8_lossy(bad)
+                ),
             }
         }
         // Length caps: 1017-token (Bearer + 1017 = 1024) accepted; larger rejected.
@@ -375,7 +420,10 @@ mod tests {
             let r = raw(status, &format!("Location: {target}\r\n"), "redirect body");
             let err = parse_response(&r, 64 * 1024).unwrap_err();
             match err {
-                HttpError::Redirect { status: got, location } => {
+                HttpError::Redirect {
+                    status: got,
+                    location,
+                } => {
                     assert_eq!(got, status, "{target}");
                     assert_eq!(location.as_deref(), Some(target));
                 }
@@ -386,13 +434,19 @@ mod tests {
         let r = raw(302, "location: http://127.0.0.1/\r\n", "");
         assert!(matches!(
             parse_response(&r, 64 * 1024),
-            Err(HttpError::Redirect { status: 302, location: Some(_) })
+            Err(HttpError::Redirect {
+                status: 302,
+                location: Some(_)
+            })
         ));
         // A redirect without a Location header is still refused.
         let r = raw(302, "", "");
         assert!(matches!(
             parse_response(&r, 64 * 1024),
-            Err(HttpError::Redirect { status: 302, location: None })
+            Err(HttpError::Redirect {
+                status: 302,
+                location: None
+            })
         ));
     }
 
@@ -405,7 +459,10 @@ mod tests {
         assert_eq!(got.body.as_slice(), b"{}");
         // Short Content-Length fails closed.
         let r = raw(200, "Content-Length: 10\r\n", "{}");
-        assert_eq!(parse_response(&r, 64).unwrap_err(), HttpError::BadContentLength);
+        assert_eq!(
+            parse_response(&r, 64).unwrap_err(),
+            HttpError::BadContentLength
+        );
         // Chunked transfer-encoding is decoded strictly.
         let chunked = "7\r\n{\"a\":1}\r\n1\r\n \r\n0\r\n\r\n";
         let r = raw(200, "Transfer-Encoding: chunked\r\n", chunked);
@@ -414,16 +471,68 @@ mod tests {
         // Oversize chunked body is bounded.
         let big = format!("10\r\n{}\r\n0\r\n\r\n", "a".repeat(16));
         let r = raw(200, "Transfer-Encoding: chunked\r\n", &big);
-        assert!(matches!(parse_response(&r, 8), Err(HttpError::BodyTooLarge { .. })));
+        assert!(matches!(
+            parse_response(&r, 8),
+            Err(HttpError::BodyTooLarge { .. })
+        ));
         // Malformed chunks fail closed.
         for bad in ["zz\r\n", "5\r\nab"] {
             let r = raw(200, "Transfer-Encoding: chunked\r\n", bad);
-            assert_eq!(parse_response(&r, 64).unwrap_err(), HttpError::BadChunked, "{bad:?}");
+            assert_eq!(
+                parse_response(&r, 64).unwrap_err(),
+                HttpError::BadChunked,
+                "{bad:?}"
+            );
         }
         // A chunk with extension parameters is accepted.
         let ext = "1;foo=bar\r\na\r\n0\r\n\r\n";
         let r = raw(200, "Transfer-Encoding: chunked\r\n", ext);
         assert_eq!(parse_response(&r, 64).unwrap().body.as_slice(), b"a");
+    }
+
+    #[test]
+    fn chunked_size_overflow_and_near_max_are_rejected_without_panic() {
+        // 16 hex digits is the largest chunk-size field the parser accepts.
+        for header in [
+            "ffffffffffffffff",
+            "fffffffffffffff0",
+            "7fffffffffffffff",
+            "1000000000000000",
+        ] {
+            let body = format!("{header}\r\n");
+            assert_eq!(
+                decode_chunked(body.as_bytes(), 64).unwrap_err(),
+                HttpError::BadChunked,
+                "{header}"
+            );
+            let r = raw(200, "Transfer-Encoding: chunked\r\n", &body);
+            assert_eq!(
+                parse_response(&r, 64).unwrap_err(),
+                HttpError::BadChunked,
+                "{header}"
+            );
+        }
+        // A chunk larger than the remaining buffer is rejected (never sliced).
+        assert_eq!(
+            decode_chunked(b"10\r\nshort\r\n", 64).unwrap_err(),
+            HttpError::BadChunked
+        );
+        // A chunk larger than max_body is rejected even when present in the body.
+        let over_max = format!("10\r\n{}\r\n0\r\n\r\n", "a".repeat(16));
+        assert!(matches!(
+            decode_chunked(over_max.as_bytes(), 8),
+            Err(HttpError::BodyTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn chunked_multi_chunk_body_still_decodes() {
+        let body = "5\r\nhello\r\n6\r\n world\r\n3\r\n!!!\r\n0\r\n\r\n";
+        let got = decode_chunked(body.as_bytes(), 64).unwrap();
+        assert_eq!(got.as_slice(), b"hello world!!!");
+        let r = raw(200, "Transfer-Encoding: chunked\r\n", body);
+        let got = parse_response(&r, 64).unwrap();
+        assert_eq!(got.body.as_slice(), b"hello world!!!");
     }
 
     #[test]
@@ -445,7 +554,11 @@ mod tests {
         // chunk cut short) must hard-error too.
         for body in ["5\r\nhello\r\n3\r\nabc", "5\r\nhel", "5\r\nhello\r\n"] {
             let r = raw(200, "Transfer-Encoding: chunked\r\n", body);
-            assert_eq!(parse_response(&r, 4096).unwrap_err(), HttpError::BadChunked, "body={body:?}");
+            assert_eq!(
+                parse_response(&r, 4096).unwrap_err(),
+                HttpError::BadChunked,
+                "body={body:?}"
+            );
         }
     }
 
@@ -457,10 +570,19 @@ mod tests {
             Err(HttpError::BodyTooLarge { len: 33, max: 32 })
         ));
         let huge = vec![b'x'; MAX_HTTP_RESPONSE + 1];
-        assert!(matches!(parse_response(&huge, 64 * 1024), Err(HttpError::TooLarge(_))));
-        assert_eq!(parse_response(b"HTTP/1.1 200 OK\r\n", 64), Err(HttpError::NoHeaderTerminator));
+        assert!(matches!(
+            parse_response(&huge, 64 * 1024),
+            Err(HttpError::TooLarge(_))
+        ));
+        assert_eq!(
+            parse_response(b"HTTP/1.1 200 OK\r\n", 64),
+            Err(HttpError::NoHeaderTerminator)
+        );
         let r = b"NOTHTTP 200 OK\r\n\r\n".to_vec();
-        assert!(matches!(parse_response(&r, 64), Err(HttpError::UnexpectedVersion(_))));
+        assert!(matches!(
+            parse_response(&r, 64),
+            Err(HttpError::UnexpectedVersion(_))
+        ));
         let r = b"HTTP/1.1 abc OK\r\n\r\n".to_vec();
         assert_eq!(parse_response(&r, 64), Err(HttpError::BadStatusLine));
         let r = b"HTTP/1.1 200 \xff\r\n\r\n".to_vec();
@@ -479,7 +601,10 @@ mod tests {
         .unwrap();
         assert!(head.contains("Bearer head-token-canary"));
         head.zeroize();
-        assert!(head.as_bytes().iter().all(|&b| b == 0), "request head must wipe");
+        assert!(
+            head.as_bytes().iter().all(|&b| b == 0),
+            "request head must wipe"
+        );
 
         let r = raw(200, "Content-Length: 21\r\n", "token=response-canary");
         let mut got = parse_response(&r, 64).unwrap();

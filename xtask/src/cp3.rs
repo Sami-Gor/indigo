@@ -108,9 +108,8 @@ pub(crate) fn parse_state_timeout(
             if opt == "--state-dir" {
                 state_dir = Some(v);
             } else {
-                timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
-                    err(&format!("argument --timeout: invalid float value: '{v}'"))
-                });
+                timeout = tlshttp::parse_timeout(&v)
+                    .unwrap_or_else(|e| err(&format!("argument --timeout: {e}")));
             }
             i += 1;
             continue;

@@ -10,7 +10,7 @@
 //!   preserved; no state is corrupted.
 
 use crate::render::{
-    self, key_at, send_button_rect, BAND_ROWS, INPUT_Y0, INPUT_Y1, Key, STATUS_Y0, STATUS_Y1,
+    self, key_at, send_button_rect, Key, BAND_ROWS, INPUT_Y0, INPUT_Y1, STATUS_Y0, STATUS_Y1,
 };
 use crate::view::{Line, LineKind, Status, ViewModel};
 
@@ -56,7 +56,13 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(vm: ViewModel) -> Self {
-        UiState { vm, focused: false, last_tap_us: None, last_tap_pos: None, sent_count: 0 }
+        UiState {
+            vm,
+            focused: false,
+            last_tap_us: None,
+            last_tap_pos: None,
+            sent_count: 0,
+        }
     }
 
     /// Process a touch-down at screen coordinates `(x, y)` at monotonic time
@@ -69,7 +75,10 @@ impl UiState {
         // 2) Debounce / ghost-tap suppression.
         if let (Some(prev_t), Some((px, py))) = (self.last_tap_us, self.last_tap_pos) {
             let dt = t_us.saturating_sub(prev_t);
-            if dt < TAP_DEBOUNCE_US && (x - px).abs() <= GHOST_RADIUS_PX && (y - py).abs() <= GHOST_RADIUS_PX {
+            if dt < TAP_DEBOUNCE_US
+                && x.abs_diff(px) <= GHOST_RADIUS_PX as u32
+                && y.abs_diff(py) <= GHOST_RADIUS_PX as u32
+            {
                 return Vec::new();
             }
         }
@@ -150,7 +159,9 @@ impl UiState {
         }
         let text = std::mem::take(&mut self.vm.draft);
         self.vm.cursor = 0;
-        self.vm.transcript.push(Line::new(text.clone(), LineKind::Outgoing));
+        self.vm
+            .transcript
+            .push(Line::new(text.clone(), LineKind::Outgoing));
         self.sent_count += 1;
         Some(text)
     }
@@ -228,5 +239,61 @@ pub fn fixture_view_model(index: usize) -> ViewModel {
             cursor: "مرحبا 你好 😀👍🏽".chars().count(),
             banner: Some("3C-04 emoji/CJK/RTL".to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_last_tap(px: i32, py: i32, t_us: u64) -> UiState {
+        let mut state = UiState::new(fixture_view_model(0));
+        state.last_tap_us = Some(t_us);
+        state.last_tap_pos = Some((px, py));
+        state
+    }
+
+    #[test]
+    fn touch_debounce_extreme_coordinates_do_not_overflow() {
+        let mut state = state_with_last_tap(i32::MIN, i32::MIN, 0);
+        let _ = state.handle_touch_down(i32::MAX, i32::MAX, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "far extreme tap is not debounced"
+        );
+
+        let mut state = state_with_last_tap(100, i32::MIN, 0);
+        let _ = state.handle_touch_down(100, i32::MAX, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "y-axis extreme tap is not debounced"
+        );
+
+        let mut state = state_with_last_tap(i32::MIN, 100, 0);
+        let _ = state.handle_touch_down(i32::MAX, 100, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "x-axis extreme tap is not debounced"
+        );
+    }
+
+    #[test]
+    fn touch_debounce_nearby_tap_still_coalesces() {
+        let mut state = state_with_last_tap(100, 200, 1_000);
+        assert!(state.handle_touch_down(108, 192, 1_001).is_empty());
+        assert_eq!(
+            state.last_tap_us,
+            Some(1_000),
+            "within radius/time is coalesced"
+        );
+        let _ = state.handle_touch_down(109, 200, 1_001);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1_001),
+            "outside ghost radius is a new tap"
+        );
     }
 }

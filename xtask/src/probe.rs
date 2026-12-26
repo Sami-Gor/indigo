@@ -266,9 +266,8 @@ pub fn probe(args: &[String]) {
             match opt.as_str() {
                 "--state-dir" => state_dir = Some(v),
                 "--timeout" => {
-                    timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
-                        arg_error(&format!("argument --timeout: invalid float value: '{v}'"))
-                    })
+                    timeout = tlshttp::parse_timeout(&v)
+                        .unwrap_or_else(|e| arg_error(&format!("argument --timeout: {e}")))
                 }
                 _ => {
                     let t = v.trim();
