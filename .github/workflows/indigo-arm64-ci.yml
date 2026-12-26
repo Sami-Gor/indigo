@@ -12,7 +12,7 @@ name: Indigo ARM64 CI
 # 262b9f2ac2a462dc34b758f72cc566b5e422dd0c) into $RUNNER_TEMP/violetos,
 # outside the Indigo workspace, so the Indigo checkout stays unmodified.
 # This workflow uses only public sources and no repository secrets; the test
-# homeserver scripts (scripts/test-homeserver-*) are deliberately not run in CI.
+# local test-homeserver flow (cargo xtask homeserver ...) is deliberately not run in CI.
 on:
   pull_request:
   push:

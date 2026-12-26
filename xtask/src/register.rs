@@ -1,6 +1,4 @@
-//! Throwaway-account registration, ported from
-//! scripts/test-homeserver-register.py. Kept behaviour-identical to the Python
-//! script, which stays in place.
+//! Throwaway-account registration (`cargo xtask homeserver register`).
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -12,13 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-const USAGE: &str = "usage: test-homeserver-register.py [-h] --state-dir STATE_DIR [--url URL]\n                                   [--timeout TIMEOUT]";
+const USAGE: &str = "usage: cargo xtask homeserver register [-h] --state-dir STATE_DIR [--url URL]\n                                   [--timeout TIMEOUT]";
 
-const HELP: &str = "usage: test-homeserver-register.py [-h] --state-dir STATE_DIR [--url URL]\n                                   [--timeout TIMEOUT]\n\nRegister the ephemeral throwaway account on the local test homeserver.\n\nReads username/password from credentials.json (mode 0600, under build/tmp),\nposts to the homeserver's loopback HTTP listener (never over the network),\nand stores the returned user_id and access token back into credentials.json\n(0600). No secret is printed, logged, or placed on a command line.\n\nPython 3.9+; standard library only.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --url URL             home server HTTP base URL (default: loopback from\n                        credentials.json)\n  --timeout TIMEOUT\n";
+const HELP: &str = "usage: cargo xtask homeserver register [-h] --state-dir STATE_DIR [--url URL]\n                                   [--timeout TIMEOUT]\n\nRegister the ephemeral throwaway account on the local test homeserver.\n\nReads username/password from credentials.json (mode 0600, under build/tmp),\nposts to the homeserver's loopback HTTP listener (never over the network),\nand stores the returned user_id and access token back into credentials.json\n(0600). No secret is printed, logged, or placed on a command line.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --url URL             home server HTTP base URL (default: loopback from\n                        credentials.json)\n  --timeout TIMEOUT\n";
 
 fn arg_error(msg: &str) -> ! {
     eprintln!("{USAGE}");
-    eprintln!("test-homeserver-register.py: error: {msg}");
+    eprintln!("cargo xtask homeserver register: error: {msg}");
     exit(2)
 }
 
@@ -28,7 +26,11 @@ fn fail(msg: &str) -> ! {
 }
 
 fn py_repr(v: &str) -> String {
-    let quote = if v.contains('\'') && !v.contains('"') { '"' } else { '\'' };
+    let quote = if v.contains('\'') && !v.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut s = String::new();
     s.push(quote);
     for c in v.chars() {
@@ -53,13 +55,17 @@ extern "C" {
 /// Minimal HTTP/1.1 POST with Connection: close, like urllib for loopback.
 /// Returns (status, body) or an error string in Python's URLError style.
 fn post_json(url: &str, payload: &Value, timeout: f64) -> Result<(u16, Value), String> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| format!("unsupported URL {url}"))?;
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported URL {url}"))?;
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) => (h.to_string(), p.parse::<u16>().unwrap_or(80)),
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()) => {
+            (h.to_string(), p.parse::<u16>().unwrap_or(80))
+        }
         _ => (hostport.to_string(), 80),
     };
     let addr = (host.as_str(), port)
@@ -76,19 +82,35 @@ fn post_json(url: &str, payload: &Value, timeout: f64) -> Result<(u16, Value), S
         "POST {path} HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nHost: {hostport}\r\nUser-Agent: indigo-test-homeserver/1\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\n\r\n",
         data.len()
     );
-    stream.write_all(req.as_bytes()).map_err(|e| errno_text(&e))?;
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| errno_text(&e))?;
     stream.write_all(&data).map_err(|e| errno_text(&e))?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).map_err(|e| errno_text(&e))?;
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| "bad response".to_string())?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "bad response".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut body = raw[split + 4..].to_vec();
-    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         body = dechunk(&body);
     }
     let text = String::from_utf8_lossy(&body).into_owned();
-    let text = if text.is_empty() { "{}".to_string() } else { text };
+    let text = if text.is_empty() {
+        "{}".to_string()
+    } else {
+        text
+    };
     let parsed = if status == 200 {
         serde_json::from_str(&text).unwrap_or(Value::Null)
     } else {
@@ -107,7 +129,9 @@ fn dechunk(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
         let line = String::from_utf8_lossy(&b[i..i + j]);
         let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
         if n == 0 {
@@ -163,7 +187,13 @@ pub fn register(args: &[String]) {
                 None => {
                     i += 1;
                     match args.get(i) {
-                        Some(v) if !(v.starts_with('-') && v.len() > 1 && v[1..].parse::<f64>().is_err()) => v.clone(),
+                        Some(v)
+                            if !(v.starts_with('-')
+                                && v.len() > 1
+                                && v[1..].parse::<f64>().is_err()) =>
+                        {
+                            v.clone()
+                        }
                         _ => arg_error(&format!("argument {opt}: expected one argument")),
                     }
                 }
@@ -173,7 +203,10 @@ pub fn register(args: &[String]) {
                 "--url" => url = Some(v),
                 _ => {
                     timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
-                        arg_error(&format!("argument --timeout: invalid float value: {}", py_repr(&v)))
+                        arg_error(&format!(
+                            "argument --timeout: invalid float value: {}",
+                            py_repr(&v)
+                        ))
                     })
                 }
             }
@@ -187,7 +220,10 @@ pub fn register(args: &[String]) {
         arg_error("the following arguments are required: --state-dir");
     }
     if !unrecognized.is_empty() {
-        arg_error(&format!("unrecognized arguments: {}", unrecognized.join(" ")));
+        arg_error(&format!(
+            "unrecognized arguments: {}",
+            unrecognized.join(" ")
+        ));
     }
 
     unsafe {
@@ -198,9 +234,17 @@ pub fn register(args: &[String]) {
     let text = match std::fs::read(&creds_path) {
         Ok(b) => match String::from_utf8(b) {
             Ok(s) => s,
-            Err(_) => fail(&format!("cannot read {}: 'utf-8' codec can't decode", creds_path.display())),
+            Err(_) => fail(&format!(
+                "cannot read {}: 'utf-8' codec can't decode",
+                creds_path.display()
+            )),
         },
-        Err(e) => fail(&format!("cannot read {}: {}: '{}'", creds_path.display(), errno_text(&e), creds_path.display())),
+        Err(e) => fail(&format!(
+            "cannot read {}: {}: '{}'",
+            creds_path.display(),
+            errno_text(&e),
+            creds_path.display()
+        )),
     };
     let mut creds: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -210,15 +254,33 @@ pub fn register(args: &[String]) {
     let base = match url {
         Some(u) => u,
         None => {
-            let host = creds.get("http_host").map(py_str).unwrap_or_else(|| "127.0.0.1".into());
-            let port = creds.get("http_port").map(|v| v.to_string()).unwrap_or_else(|| "None".into());
+            let host = creds
+                .get("http_host")
+                .map(py_str)
+                .unwrap_or_else(|| "127.0.0.1".into());
+            let port = creds
+                .get("http_port")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "None".into());
             format!("http://{host}:{port}")
         }
     };
-    let username = creds.get("username").cloned().unwrap_or_else(|| fail("'username'"));
-    let password = creds.get("password").cloned().unwrap_or_else(|| fail("'password'"));
-    let device_id = creds.get("device_id").cloned().unwrap_or_else(|| json!("INDIGO_TEST"));
-    let endpoint = format!("{}/_matrix/client/v3/register?kind=user", base.trim_end_matches('/'));
+    let username = creds
+        .get("username")
+        .cloned()
+        .unwrap_or_else(|| fail("'username'"));
+    let password = creds
+        .get("password")
+        .cloned()
+        .unwrap_or_else(|| fail("'password'"));
+    let device_id = creds
+        .get("device_id")
+        .cloned()
+        .unwrap_or_else(|| json!("INDIGO_TEST"));
+    let endpoint = format!(
+        "{}/_matrix/client/v3/register?kind=user",
+        base.trim_end_matches('/')
+    );
 
     let mut body = json!({
         "username": username,
@@ -247,7 +309,10 @@ pub fn register(args: &[String]) {
     }
 
     if status != 200 {
-        let errcode = answer.get("errcode").map(py_str).unwrap_or_else(|| "unknown".into());
+        let errcode = answer
+            .get("errcode")
+            .map(py_str)
+            .unwrap_or_else(|| "unknown".into());
         eprintln!("register: failed status={status} errcode={errcode}");
         exit(1);
     }
@@ -256,12 +321,21 @@ pub fn register(args: &[String]) {
         exit(1);
     }
 
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let fallback_device = creds.get("device_id").cloned().unwrap_or_else(|| json!(""));
     let registered_device = answer.get("device_id").cloned().unwrap_or(fallback_device);
     if let Some(obj) = creds.as_object_mut() {
-        obj.insert("user_id".into(), answer.get("user_id").cloned().unwrap_or(Value::Null));
-        obj.insert("access_token".into(), answer.get("access_token").cloned().unwrap_or(Value::Null));
+        obj.insert(
+            "user_id".into(),
+            answer.get("user_id").cloned().unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "access_token".into(),
+            answer.get("access_token").cloned().unwrap_or(Value::Null),
+        );
         obj.insert("registered_device_id".into(), registered_device);
         obj.insert("registered_at_unix".into(), json!(now));
     }
@@ -269,13 +343,21 @@ pub fn register(args: &[String]) {
     let mut out = serde_json::to_string_pretty(&creds).unwrap_or_default();
     out.push('\n');
     let tmp = creds_path.with_file_name(".credentials.json.tmp");
-    let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
         .unwrap_or_else(|e| fail(&errno_text(&e)));
-    f.write_all(out.as_bytes()).unwrap_or_else(|e| fail(&errno_text(&e)));
+    f.write_all(out.as_bytes())
+        .unwrap_or_else(|e| fail(&errno_text(&e)));
     drop(f);
     let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     std::fs::rename(&tmp, &creds_path).unwrap_or_else(|e| fail(&errno_text(&e)));
-    println!("register: ok status=200 user_id_stored=true access_token_stored=true (values not printed)");
+    println!(
+        "register: ok status=200 user_id_stored=true access_token_stored=true (values not printed)"
+    );
     let _: &Path = &state;
     exit(0);
 }

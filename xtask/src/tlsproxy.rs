@@ -1,5 +1,4 @@
-//! TLS-terminating test proxy, ported from scripts/test-homeserver-tls-proxy.py.
-//! Kept behaviour-identical to the Python script, which stays in place.
+//! TLS-terminating test proxy (`cargo xtask homeserver tls-proxy`).
 //! Each connection is relayed by one thread that polls both directions.
 
 use std::io::{ErrorKind, Read, Write};
@@ -13,13 +12,13 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ServerConfig, ServerConnection};
 
-const USAGE: &str = "usage: test-homeserver-tls-proxy.py [-h] [--listen-host LISTEN_HOST]\n                                    [--listen-port LISTEN_PORT]\n                                    [--upstream-host UPSTREAM_HOST]\n                                    [--upstream-port UPSTREAM_PORT] --cert\n                                    CERT --key KEY [--server-name SERVER_NAME]";
+const USAGE: &str = "usage: cargo xtask homeserver tls-proxy [-h] [--listen-host LISTEN_HOST]\n                                    [--listen-port LISTEN_PORT]\n                                    [--upstream-host UPSTREAM_HOST]\n                                    [--upstream-port UPSTREAM_PORT] --cert\n                                    CERT --key KEY [--server-name SERVER_NAME]";
 
-const HELP_TAIL: &str = "\n\nMinimal TLS-terminating TCP proxy for the Indigo local test homeserver.\n\nThe guest only ever sees `https://<server_name>/...` (SNI and certificate\nvalidation use <server_name>). `tools/net_relay.py` maps that name to\n127.0.0.1:<tls-port> on this host; this proxy terminates TLS with the locally\ngenerated certificate (SAN DNS:<server_name>) and forwards the plain HTTP\nbytes to the homeserver, which listens on 127.0.0.1:<http-port>.\n\nSynapse and Conduit both run plain HTTP behind this proxy, so the same cert\nguidance applies to either implementation. Nothing about a request (headers,\npaths, bodies, tokens, passwords) is logged: only startup and generic socket\nerrors go to stderr. The script never reads credentials.\n\nPython 3.9+; standard library only.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --listen-host LISTEN_HOST\n  --listen-port LISTEN_PORT\n  --upstream-host UPSTREAM_HOST\n  --upstream-port UPSTREAM_PORT\n  --cert CERT           server certificate PEM (SAN DNS:<server-name>)\n  --key KEY             server private key PEM (mode 0600)\n  --server-name SERVER_NAME\n                        only used in the startup log line\n";
+const HELP_TAIL: &str = "\n\nMinimal TLS-terminating TCP proxy for the Indigo local test homeserver.\n\nThe guest only ever sees `https://<server_name>/...` (SNI and certificate\nvalidation use <server_name>). `tools/net_relay.py` maps that name to\n127.0.0.1:<tls-port> on this host; this proxy terminates TLS with the locally\ngenerated certificate (SAN DNS:<server_name>) and forwards the plain HTTP\nbytes to the homeserver, which listens on 127.0.0.1:<http-port>.\n\nSynapse and Conduit both run plain HTTP behind this proxy, so the same cert\nguidance applies to either implementation. Nothing about a request (headers,\npaths, bodies, tokens, passwords) is logged: only startup and generic socket\nerrors go to stderr. The script never reads credentials.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --listen-host LISTEN_HOST\n  --listen-port LISTEN_PORT\n  --upstream-host UPSTREAM_HOST\n  --upstream-port UPSTREAM_PORT\n  --cert CERT           server certificate PEM (SAN DNS:<server-name>)\n  --key KEY             server private key PEM (mode 0600)\n  --server-name SERVER_NAME\n                        only used in the startup log line\n";
 
 fn arg_error(msg: &str) -> ! {
     eprintln!("{USAGE}");
-    eprintln!("test-homeserver-tls-proxy.py: error: {msg}");
+    eprintln!("cargo xtask homeserver tls-proxy: error: {msg}");
     std::process::exit(2)
 }
 
@@ -51,7 +50,10 @@ fn py_int(v: &str) -> Option<i64> {
 }
 
 fn would_block(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted)
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
 }
 
 fn flush_tls(conn: &mut ServerConnection, sock: &mut TcpStream) -> bool {
@@ -77,7 +79,11 @@ fn handle(mut client: TcpStream, cfg: Arc<ServerConfig>, up_host: String, up_por
         match conn.complete_io(&mut client) {
             Ok(_) => {}
             Err(e) => {
-                let kind = if e.kind() == ErrorKind::UnexpectedEof { "SSLEOFError" } else { "SSLError" };
+                let kind = if e.kind() == ErrorKind::UnexpectedEof {
+                    "SSLEOFError"
+                } else {
+                    "SSLError"
+                };
                 log(&format!("connection closed: {kind}"));
                 return;
             }
@@ -86,7 +92,11 @@ fn handle(mut client: TcpStream, cfg: Arc<ServerConfig>, up_host: String, up_por
     let mut up = match TcpStream::connect((up_host.as_str(), up_port)) {
         Ok(u) => u,
         Err(e) => {
-            let kind = if e.kind() == ErrorKind::ConnectionRefused { "ConnectionRefusedError" } else { "OSError" };
+            let kind = if e.kind() == ErrorKind::ConnectionRefused {
+                "ConnectionRefusedError"
+            } else {
+                "OSError"
+            };
             log(&format!("connection closed: {kind}"));
             return;
         }
@@ -158,7 +168,9 @@ fn handle(mut client: TcpStream, cfg: Arc<ServerConfig>, up_host: String, up_por
                 }
                 Ok(n) => {
                     progressed = true;
-                    if conn.writer().write_all(&buf[..n]).is_err() || !flush_tls(&mut conn, &mut client) {
+                    if conn.writer().write_all(&buf[..n]).is_err()
+                        || !flush_tls(&mut conn, &mut client)
+                    {
                         client_eof = true;
                     }
                 }
@@ -201,13 +213,24 @@ pub fn tls_proxy(args: &[String]) {
             Some((o, v)) if o.starts_with("--") => (o.to_string(), Some(v.to_string())),
             _ => (a.clone(), None),
         };
-        if matches!(opt.as_str(), "--listen-host" | "--listen-port" | "--upstream-host" | "--upstream-port" | "--cert" | "--key" | "--server-name") {
+        if matches!(
+            opt.as_str(),
+            "--listen-host"
+                | "--listen-port"
+                | "--upstream-host"
+                | "--upstream-port"
+                | "--cert"
+                | "--key"
+                | "--server-name"
+        ) {
             let v = match inline {
                 Some(v) => v,
                 None => {
                     i += 1;
                     match args.get(i) {
-                        Some(v) if !(v.starts_with('-') && v.len() > 1 && py_int(v).is_none()) => v.clone(),
+                        Some(v) if !(v.starts_with('-') && v.len() > 1 && py_int(v).is_none()) => {
+                            v.clone()
+                        }
                         _ => arg_error(&format!("argument {opt}: expected one argument")),
                     }
                 }
@@ -235,12 +258,26 @@ pub fn tls_proxy(args: &[String]) {
         missing.push("--key");
     }
     if !missing.is_empty() {
-        arg_error(&format!("the following arguments are required: {}", missing.join(", ")));
+        arg_error(&format!(
+            "the following arguments are required: {}",
+            missing.join(", ")
+        ));
     }
-    let listen_port = py_int(&listen_port_s).unwrap_or_else(|| arg_error(&format!("argument --listen-port: invalid int value: '{listen_port_s}'")));
-    let up_port = py_int(&up_port_s).unwrap_or_else(|| arg_error(&format!("argument --upstream-port: invalid int value: '{up_port_s}'")));
+    let listen_port = py_int(&listen_port_s).unwrap_or_else(|| {
+        arg_error(&format!(
+            "argument --listen-port: invalid int value: '{listen_port_s}'"
+        ))
+    });
+    let up_port = py_int(&up_port_s).unwrap_or_else(|| {
+        arg_error(&format!(
+            "argument --upstream-port: invalid int value: '{up_port_s}'"
+        ))
+    });
     if !unrecognized.is_empty() {
-        arg_error(&format!("unrecognized arguments: {}", unrecognized.join(" ")));
+        arg_error(&format!(
+            "unrecognized arguments: {}",
+            unrecognized.join(" ")
+        ));
     }
     if !(1..=65535).contains(&listen_port) || !(1..=65535).contains(&up_port) {
         arg_error("ports must be 1..65535");
@@ -276,16 +313,21 @@ pub fn tls_proxy(args: &[String]) {
             std::process::exit(1);
         });
     let cfg = Arc::new(cfg);
-    let listener = TcpListener::bind((listen_host.as_str(), listen_port as u16)).unwrap_or_else(|e| {
-        eprintln!("OSError: {e}");
-        std::process::exit(1);
-    });
+    let listener =
+        TcpListener::bind((listen_host.as_str(), listen_port as u16)).unwrap_or_else(|e| {
+            eprintln!("OSError: {e}");
+            std::process::exit(1);
+        });
     let _ = listener.set_nonblocking(true);
     unsafe {
         signal(15, on_stop as *const () as usize);
         signal(2, on_stop as *const () as usize);
     }
-    let label = if server_name.is_empty() { String::new() } else { format!(" ({server_name})") };
+    let label = if server_name.is_empty() {
+        String::new()
+    } else {
+        format!(" ({server_name})")
+    };
     log(&format!("listening on {listen_host}:{listen_port} -> {up_host}:{up_port}{label}; TLS terminated, request data not logged"));
     while !STOPPING.load(Ordering::SeqCst) {
         match listener.accept() {

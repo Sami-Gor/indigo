@@ -145,7 +145,7 @@ def main():
     mapping = STATE / "mapping.json"
     config_path = STATE / "test-config.json"
     if not mapping.exists() or not config_path.exists():
-        sys.exit(f"missing test homeserver state under {STATE}; run scripts/test-homeserver-start.sh and scripts/test-homeserver-test-config.py")
+        sys.exit(f"missing test homeserver state under {STATE}; run cargo xtask homeserver start and cargo xtask homeserver test-config")
     net_hosts = mapping.read_text().strip()
     cfg = json.loads(config_path.read_text())
     guest.stage_image(image_arg, PERSIST, fresh_disk=True)

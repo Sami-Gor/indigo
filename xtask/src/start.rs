@@ -1,9 +1,11 @@
-//! Test-homeserver start, ported from scripts/test-homeserver-start.sh.
-//! Kept behaviour-identical to the shell script, which stays in place.
+//! Test-homeserver start (`cargo xtask homeserver start`). Calls the xtask
+//! Rust prepare, tls-proxy, register and check subcommands; no Python scripts
+//! or inline Python run on this path.
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -11,14 +13,10 @@ use std::process::{exit, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::homeserver::{guard_state_dir, read_line};
+use crate::homeserver::{guard_state_dir, read_line, stop_state};
 use crate::repo_root;
 
-const START_HELP: &str = "Start a throwaway Synapse or Conduit test homeserver plus a TLS proxy for\nIndigo/VioletOS QEMU tests. All state (random credentials, config secrets,\nlocal CA and server certificate, database, logs) goes under an ignored\nbuild/ path, mode 0700/0600. Secrets are generated fresh per run and are\nnever printed: never commit the state directory, never paste its contents.\n\n  ./scripts/test-homeserver-start.sh [--implementation synapse|conduit] \\\n      [--name indigo-hs.test] [--http-port 8008] [--tls-port 8448] \\\n      [--state-dir build/tmp/test-homeserver] [--force] [--prepare-only]\n\nSynapse: set SYNAPSE_BIN to an existing synapse_homeserver binary; set\nTEST_HOMESERVER_DOCKER=1 to run a container image (default\nghcr.io/element-hq/synapse:latest, override with TEST_HOMESERVER_DOCKER_IMAGE;\nthe state dir is bind-mounted at the same absolute path); or set\nTEST_HOMESERVER_INSTALL=1 to create a venv under the state dir and install\nmatrix-synapse (TEST_HOMESERVER_SYNAPSE_SPEC may pin a version, e.g.\nmatrix-synapse==1.141.0).\n";
-
-const PYCHK: &str = "\nimport ssl, sys\nv = ssl.OPENSSL_VERSION\nsys.exit(0 if v.startswith(\"OpenSSL 3\") or v.startswith(\"OpenSSL 4\") else 1)\n";
-
-const PY_READY: &str = "\nimport sys, urllib.request\nurl = \"http://127.0.0.1:%s/_matrix/client/versions\" % sys.argv[1]\ntry:\n    with urllib.request.urlopen(url, timeout=2) as r:\n        body = r.read(65536)\n        ok = r.status == 200 and b'\"versions\"' in body\nexcept Exception:\n    ok = False\nsys.exit(0 if ok else 1)\n";
+const START_HELP: &str = "Start a throwaway Synapse or Conduit test homeserver plus a TLS proxy for\nIndigo/VioletOS QEMU tests. All state (random credentials, config secrets,\nlocal CA and server certificate, database, logs) goes under an ignored\nbuild/ path, mode 0700/0600. Secrets are generated fresh per run and are\nnever printed: never commit the state directory, never paste its contents.\n\n  cargo xtask homeserver start [--implementation synapse|conduit] \\\n      [--name indigo-hs.test] [--http-port 8008] [--tls-port 8448] \\\n      [--state-dir build/tmp/test-homeserver] [--force] [--prepare-only]\n\nSynapse: set SYNAPSE_BIN to an existing synapse_homeserver binary; set\nTEST_HOMESERVER_DOCKER=1 to run a container image (default\nghcr.io/element-hq/synapse:latest, override with TEST_HOMESERVER_DOCKER_IMAGE;\nthe state dir is bind-mounted at the same absolute path); an existing\n<state-dir>/venv/bin/synapse_homeserver or synapse_homeserver on PATH is\nused too.\n";
 
 fn lossy(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -29,7 +27,9 @@ fn nonempty_env(name: &str) -> Option<String> {
 }
 
 fn mode_of(p: &Path) -> Option<(bool, u32)> {
-    fs::metadata(p).ok().map(|m| (m.is_file(), m.permissions().mode()))
+    fs::metadata(p)
+        .ok()
+        .map(|m| (m.is_file(), m.permissions().mode()))
 }
 
 /// `[ -x path ]`: exists and has an execute bit.
@@ -41,9 +41,16 @@ fn test_x(p: &Path) -> bool {
 fn command_v(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     for d in env::split_paths(&path) {
-        let d = if d.as_os_str().is_empty() { PathBuf::from(".") } else { d };
+        let d = if d.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            d
+        };
         let c = d.join(name);
-        if mode_of(&c).map(|(f, m)| f && m & 0o111 != 0).unwrap_or(false) {
+        if mode_of(&c)
+            .map(|(f, m)| f && m & 0o111 != 0)
+            .unwrap_or(false)
+        {
             return Some(c);
         }
     }
@@ -67,7 +74,11 @@ fn quiet(cmd: &mut Command) -> bool {
 }
 
 fn append_log(path: &Path) -> fs::File {
-    OpenOptions::new().create(true).append(true).open(path).unwrap_or_else(|_| exit(1))
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|_| exit(1))
 }
 
 /// Run a command with stdout+stderr appended to `log`; returns success.
@@ -89,42 +100,83 @@ fn spawn_logged(cmd: &mut Command, log: &Path) -> u32 {
     }
 }
 
-fn run_python_stdin(python: &str, code: &str, arg: Option<&str>) -> bool {
-    let mut c = Command::new(python);
-    c.arg("-");
-    if let Some(a) = arg {
-        c.arg(a);
-    }
-    c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    c.spawn()
-        .ok()
-        .map(|mut ch| {
-            if let Some(mut s) = ch.stdin.take() {
-                let _ = s.write_all(code.as_bytes());
-            }
-            ch.wait().map(|s| s.success()).unwrap_or(false)
-        })
-        .unwrap_or(false)
-}
-
-fn pick_python() -> String {
-    if let Some(p) = nonempty_env("TEST_HOMESERVER_PYTHON") {
-        if test_x(Path::new(&p)) {
-            return p;
-        }
-    }
-    for cand in ["python3.13", "python3.12", "python3.11", "python3"] {
-        if let Some(p) = command_v(cand) {
-            if run_python_stdin(&lossy(&p), PYCHK, None) {
-                return lossy(&p);
-            }
-        }
-    }
-    "python3".to_string()
-}
-
 fn exit_code_of(status: std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+/// Path to the running xtask binary, used to invoke its Rust homeserver
+/// subcommands (prepare, tls-proxy, register, check) as child processes.
+fn xtask_exe() -> PathBuf {
+    env::current_exe().unwrap_or_else(|e| {
+        eprintln!("test-homeserver-start: cannot resolve xtask executable: {e}");
+        exit(1);
+    })
+}
+
+fn dechunk(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let line = String::from_utf8_lossy(&b[i..i + j]);
+        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        let start = i + j + 2;
+        out.extend_from_slice(&b[start..(start + n).min(b.len())]);
+        i = start + n + 2;
+    }
+    out
+}
+
+/// GET http://127.0.0.1:<port>/_matrix/client/versions and accept status 200
+/// with a `"versions"` field in the body, as the old readiness probe did.
+fn http_ready(port: &str) -> bool {
+    let Ok(mut addrs) = format!("127.0.0.1:{port}").to_socket_addrs() else {
+        return false;
+    };
+    let Some(addr) = addrs.next() else {
+        return false;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /_matrix/client/versions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: */*\r\nUser-Agent: indigo-test-homeserver-start/1\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut raw = Vec::new();
+    let _ = stream.take(65536).read_to_end(&mut raw);
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        return false;
+    }
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        dechunk(&raw[split + 4..])
+    } else {
+        raw[split + 4..].to_vec()
+    };
+    body.windows(10).any(|w| w == b"\"versions\"")
 }
 
 extern "C" {
@@ -133,18 +185,12 @@ extern "C" {
 }
 
 struct Ctx {
-    root: PathBuf,
     state: PathBuf,
 }
 
 impl Ctx {
     fn stop_now(&self) {
-        let _ = Command::new(self.root.join("scripts/test-homeserver-stop.sh"))
-            .arg("--state-dir")
-            .arg(&self.state)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        stop_state(&self.state, false, true);
     }
 
     /// The script's EXIT trap: on failure, report and stop what was started.
@@ -161,7 +207,10 @@ impl Ctx {
 }
 
 fn docker_name_for(state: &Path) -> String {
-    let base = state.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = state
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let filtered: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
@@ -180,7 +229,6 @@ pub fn homeserver_start(args: &[String]) {
         libc_umask(0o077);
     }
     let root = repo_root();
-    let python = pick_python();
 
     let mut imp = "synapse".to_string();
     let mut name = "indigo-hs.test".to_string();
@@ -194,11 +242,16 @@ pub fn homeserver_start(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        let takes_value = matches!(a, "--implementation" | "-i" | "--name" | "--http-port" | "--tls-port" | "--state-dir");
+        let takes_value = matches!(
+            a,
+            "--implementation" | "-i" | "--name" | "--http-port" | "--tls-port" | "--state-dir"
+        );
         if takes_value {
             // bash: VAR="${2:-}"; shift 2. With no value left, bash 3.2's shift
             // fails and `set -e` ends the script silently with status 1.
-            let Some(v) = args.get(i + 1).cloned() else { exit(1) };
+            let Some(v) = args.get(i + 1).cloned() else {
+                exit(1)
+            };
             match a {
                 "--implementation" | "-i" => imp = v,
                 "--name" => name = v,
@@ -235,6 +288,9 @@ pub fn homeserver_start(args: &[String]) {
     let sd = lossy(&state);
 
     let mut prep: Vec<String> = vec![
+        "homeserver".into(),
+        "prepare".into(),
+        // prepare's own child handles state-dir guard/ordering exactly as before.
         "--repo-root".into(),
         lossy(&root),
         "--state-dir".into(),
@@ -255,7 +311,7 @@ pub fn homeserver_start(args: &[String]) {
     if force {
         prep.push("--force".into());
     }
-    match Command::new(&python).arg(root.join("scripts/test-homeserver-prepare.py")).args(&prep).status() {
+    match Command::new(xtask_exe()).args(&prep).status() {
         Ok(s) if s.success() => {}
         Ok(s) => exit(exit_code_of(s)),
         Err(_) => exit(127),
@@ -265,7 +321,9 @@ pub fn homeserver_start(args: &[String]) {
         exit(0);
     }
 
-    let ctx = Ctx { root: root.clone(), state: state.clone() };
+    let ctx = Ctx {
+        state: state.clone(),
+    };
 
     // Refuse to double-start if a recorded process is still alive.
     for pidfile in ["server.pid", "tls-proxy.pid"] {
@@ -273,7 +331,10 @@ pub fn homeserver_start(args: &[String]) {
         if pf.is_file() {
             let pid = read_line(&pf);
             if !pid.is_empty() && kill0(&pid) {
-                eprintln!("test-homeserver-start: process {pid} ({}) is still running; stop it first", lossy(&pf));
+                eprintln!(
+                    "test-homeserver-start: process {pid} ({}) is still running; stop it first",
+                    lossy(&pf)
+                );
                 exit(1);
             }
         }
@@ -288,30 +349,15 @@ pub fn homeserver_start(args: &[String]) {
             server_bin.clear();
         } else if let Some(b) = nonempty_env("SYNAPSE_BIN") {
             server_bin = b;
-        } else if test_x(&state.join("venv/bin/synapse_homeserver")) && state.join("venv/bin/synapse_homeserver").is_file() {
+        } else if test_x(&state.join("venv/bin/synapse_homeserver"))
+            && state.join("venv/bin/synapse_homeserver").is_file()
+        {
             server_bin = lossy(&state.join("venv/bin/synapse_homeserver"));
         } else if let Some(p) = command_v("synapse_homeserver") {
             server_bin = lossy(&p);
-        } else if env::var("TEST_HOMESERVER_INSTALL").ok().as_deref() == Some("1") {
-            let pip_log = state.join("pip.log");
-            eprintln!("test-homeserver: installing matrix-synapse into {sd}/venv (logs: {})", lossy(&pip_log));
-            if !run_logged(Command::new("python3").args(["-m", "venv"]).arg(state.join("venv")), &pip_log) {
-                eprintln!("test-homeserver-start: python3 -m venv failed; see {}", lossy(&pip_log));
-                exit(1);
-            }
-            let spec = nonempty_env("TEST_HOMESERVER_SYNAPSE_SPEC").unwrap_or_else(|| "matrix-synapse".into());
-            if !run_logged(
-                Command::new(state.join("venv/bin/python"))
-                    .args(["-m", "pip", "install", "--quiet", "--disable-pip-version-check", &spec]),
-                &pip_log,
-            ) {
-                eprintln!("test-homeserver-start: pip install matrix-synapse failed; see {}", lossy(&pip_log));
-                exit(1);
-            }
-            server_bin = lossy(&state.join("venv/bin/synapse_homeserver"));
         } else {
             eprintln!("test-homeserver-start: synapse_homeserver not found.");
-            eprintln!("  Set SYNAPSE_BIN=/path/to/synapse_homeserver, or TEST_HOMESERVER_INSTALL=1 to install it into {sd}/venv.");
+            eprintln!("  Set SYNAPSE_BIN=/path/to/synapse_homeserver, or install it at {sd}/venv/bin/synapse_homeserver.");
             exit(1);
         }
     } else {
@@ -322,14 +368,16 @@ pub fn homeserver_start(args: &[String]) {
         } else if let Some(p) = command_v("conduwuit") {
             server_bin = lossy(&p);
         } else {
-            eprintln!("test-homeserver-start: conduit binary not found; set CONDUIT_BIN=/path/to/conduit");
+            eprintln!(
+                "test-homeserver-start: conduit binary not found; set CONDUIT_BIN=/path/to/conduit"
+            );
             exit(1);
         }
         log_file = state.join("conduit.log");
     }
 
-    let docker_image =
-        nonempty_env("TEST_HOMESERVER_DOCKER_IMAGE").unwrap_or_else(|| "ghcr.io/element-hq/synapse:latest".into());
+    let docker_image = nonempty_env("TEST_HOMESERVER_DOCKER_IMAGE")
+        .unwrap_or_else(|| "ghcr.io/element-hq/synapse:latest".into());
     let mut docker_name = String::new();
     if docker {
         if command_v("docker").is_none() {
@@ -337,14 +385,20 @@ pub fn homeserver_start(args: &[String]) {
             exit(1);
         }
         if !quiet(Command::new("docker").arg("info")) {
-            eprintln!("test-homeserver-start: docker daemon is not running; start Docker or use TEST_HOMESERVER_INSTALL=1");
+            eprintln!("test-homeserver-start: docker daemon is not running; start Docker or set SYNAPSE_BIN");
             exit(1);
         }
         if !quiet(Command::new("docker").args(["image", "inspect", &docker_image])) {
             let pip_log = state.join("pip.log");
             eprintln!("test-homeserver: pulling {docker_image}");
-            if !run_logged(Command::new("docker").args(["pull", &docker_image]), &pip_log) {
-                eprintln!("test-homeserver-start: docker pull {docker_image} failed; see {}", lossy(&pip_log));
+            if !run_logged(
+                Command::new("docker").args(["pull", &docker_image]),
+                &pip_log,
+            ) {
+                eprintln!(
+                    "test-homeserver-start: docker pull {docker_image} failed; see {}",
+                    lossy(&pip_log)
+                );
                 exit(1);
             }
         }
@@ -370,7 +424,11 @@ pub fn homeserver_start(args: &[String]) {
         write_pid(&server_pid_path, spawn_logged(&mut c, &log_file));
         let _ = fs::write(state.join("docker.name"), format!("{docker_name}\n"));
     } else {
-        let cfg = if imp == "synapse" { "homeserver.yaml" } else { "conduit.toml" };
+        let cfg = if imp == "synapse" {
+            "homeserver.yaml"
+        } else {
+            "conduit.toml"
+        };
         // ( cd "$STATE_DIR" && exec "$SERVER_BIN" -c ... ): exec replaces the
         // subshell, so the recorded pid is the server itself.
         let mut c = Command::new(&server_bin);
@@ -382,41 +440,61 @@ pub fn homeserver_start(args: &[String]) {
     let mut ready = false;
     let mut n = 0;
     while n < 90 {
-        if run_python_stdin(&python, PY_READY, Some(&http_port)) {
+        if http_ready(&http_port) {
             ready = true;
             break;
         }
         let spid = read_line(&server_pid_path);
         if !kill0(&spid) {
-            eprintln!("test-homeserver-start: homeserver exited during startup; see {}", lossy(&log_file));
+            eprintln!(
+                "test-homeserver-start: homeserver exited during startup; see {}",
+                lossy(&log_file)
+            );
             ctx.fail_with(1);
         }
         sleep(Duration::from_secs(1));
         n += 1;
     }
     if !ready {
-        eprintln!("test-homeserver-start: homeserver not ready within 90s; see {}", lossy(&log_file));
+        eprintln!(
+            "test-homeserver-start: homeserver not ready within 90s; see {}",
+            lossy(&log_file)
+        );
         ctx.fail_with(1);
     }
 
-    // TLS terminator in front of the loopback HTTP listener.
-    let mut proxy = Command::new(&python);
+    // TLS terminator in front of the loopback HTTP listener (a background
+    // xtask Rust subprocess).
+    let mut proxy = Command::new(xtask_exe());
     proxy
-        .arg(root.join("scripts/test-homeserver-tls-proxy.py"))
-        .args(["--listen-host", "127.0.0.1", "--listen-port", &tls_port])
-        .args(["--upstream-host", "127.0.0.1", "--upstream-port", &http_port])
+        .args([
+            "homeserver",
+            "tls-proxy",
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            &tls_port,
+        ])
+        .args([
+            "--upstream-host",
+            "127.0.0.1",
+            "--upstream-port",
+            &http_port,
+        ])
         .arg("--cert")
         .arg(state.join("server.pem"))
         .arg("--key")
         .arg(state.join("server-key.pem"))
         .args(["--server-name", &name]);
-    write_pid(&state.join("tls-proxy.pid"), spawn_logged(&mut proxy, &state.join("tls-proxy.log")));
+    write_pid(
+        &state.join("tls-proxy.pid"),
+        spawn_logged(&mut proxy, &state.join("tls-proxy.log")),
+    );
     sleep(Duration::from_secs(1));
 
     // Register the ephemeral throwaway account (values stay in credentials.json).
-    match Command::new(&python)
-        .arg(root.join("scripts/test-homeserver-register.py"))
-        .arg("--state-dir")
+    match Command::new(xtask_exe())
+        .args(["homeserver", "register", "--state-dir"])
         .arg(&state)
         .args(["--url", &format!("http://127.0.0.1:{http_port}")])
         .status()
@@ -428,9 +506,8 @@ pub fn homeserver_start(args: &[String]) {
 
     // Verify the exact host-side path the relay will use: TLS to 127.0.0.1:tls-port
     // with SNI/Host <name>, checked against the generated CA.
-    match Command::new(&python)
-        .arg(root.join("scripts/test-homeserver-check.py"))
-        .arg("--state-dir")
+    match Command::new(xtask_exe())
+        .args(["homeserver", "check", "--state-dir"])
         .arg(&state)
         .status()
     {
@@ -448,8 +525,14 @@ pub fn homeserver_start(args: &[String]) {
         m.pop();
     }
     println!("mapping (VIOLET_NET_HOSTS): {m}");
-    println!("ca_cert (for VIOLET_SSL_CERTS): {}", lossy(&state.join("ca.pem")));
-    println!("credentials_file: {} (mode 0600; values never printed)", lossy(&state.join("credentials.json")));
-    println!("stop: {} --state-dir {sd} [--purge]", lossy(&root.join("scripts/test-homeserver-stop.sh")));
+    println!(
+        "ca_cert (for VIOLET_SSL_CERTS): {}",
+        lossy(&state.join("ca.pem"))
+    );
+    println!(
+        "credentials_file: {} (mode 0600; values never printed)",
+        lossy(&state.join("credentials.json"))
+    );
+    println!("stop: cargo xtask homeserver stop --state-dir {sd} [--purge]");
     exit(0);
 }

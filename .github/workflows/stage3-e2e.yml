@@ -28,7 +28,6 @@ env:
   VIOLET_EMULATOR_ACCEL: tcg
   VIOLETOS_REPO: https://github.com/Immortal-Protocols/VioletOS.git
   TEST_HOMESERVER_DOCKER: "1"
-  TEST_HOMESERVER_PYTHON: python3
   # Match VioletOS's own CI: skip heavy open apps and disable release LTO.
   VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,chopper
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -125,8 +124,8 @@ jobs:
       - name: Start local throwaway TLS 1.3 test homeserver
         run: |
           set -euo pipefail
-          ./scripts/test-homeserver-start.sh --force
-          python3 scripts/test-homeserver-test-config.py --state-dir build/tmp/test-homeserver
+          cargo xtask homeserver start --force
+          cargo xtask homeserver test-config --state-dir build/tmp/test-homeserver
 
       - name: Build Indigo Stage 3 E2E apps
         env:
@@ -185,4 +184,4 @@ jobs:
 
       - name: Stop test homeserver
         if: always()
-        run: ./scripts/test-homeserver-stop.sh --state-dir build/tmp/test-homeserver --purge || true
+        run: cargo xtask homeserver stop --state-dir build/tmp/test-homeserver --purge || true

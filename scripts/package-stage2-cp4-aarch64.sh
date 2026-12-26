@@ -6,7 +6,7 @@
 # documented local test-only Home visibility patch if not applied.
 #
 # Requires a state dir produced by:
-#   scripts/test-homeserver-start.sh ... ; scripts/test-homeserver-test-config.py
+#   cargo xtask homeserver start ... ; cargo xtask homeserver test-config
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 VIOLET="${VIOLETOS_DIR:-$ROOT/../violetos-indigo-base}"
@@ -16,11 +16,11 @@ mkdir -p "$OUT/initfs-extra/apps" "$OUT/initfs-extra/etc/indigo"
 cp "$ROOT/target/aarch64-unknown-linux-musl/release/indigo-core" "$OUT/initfs-extra/apps/indigo-core"
 cp "$ROOT/target/aarch64-unknown-linux-musl/release/indigo-net" "$OUT/initfs-extra/apps/indigo-net"
 if [ ! -s "$STATE/test-config.json" ]; then
-  echo "missing $STATE/test-config.json; run scripts/test-homeserver-start.sh and scripts/test-homeserver-test-config.py first" >&2
+  echo "missing $STATE/test-config.json; run cargo xtask homeserver start and cargo xtask homeserver test-config first" >&2
   exit 1
 fi
 if [ ! -s "$STATE/ca.pem" ]; then
-  echo "missing $STATE/ca.pem (test CA); run scripts/test-homeserver-start.sh first" >&2
+  echo "missing $STATE/ca.pem (test CA); run cargo xtask homeserver start first" >&2
   exit 1
 fi
 cp "$STATE/test-config.json" "$OUT/initfs-extra/etc/indigo/test-config.json"

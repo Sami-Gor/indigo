@@ -1,7 +1,7 @@
 //! Checkpoint 3 login / session-restore helpers for indigo-core.
 //!
 //! - `TestConfig`: the throwaway test-homeserver configuration written by
-//!   `scripts/test-homeserver-test-config.py` (`/etc/indigo/test-config.json`
+//!   `cargo xtask homeserver test-config` (`/etc/indigo/test-config.json`
 //!   in the QEMU image, injected via `VIOLET_INITFS_EXTRA`). Only the
 //!   `test-homeserver` build reads it; parsing and validation are always
 //!   compiled so they can be unit-tested, but release builds never touch the
@@ -90,7 +90,9 @@ pub fn host_is_forbidden(host: &str) -> bool {
         return true;
     }
     // Numeric IPv4 literals are refused as homeserver hostnames.
-    if h.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+    if h.split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
         return true;
     }
     false
@@ -273,7 +275,10 @@ pub fn build_login_body(
     }
     let body = LoginBody {
         kind: "m.login.password",
-        identifier: LoginIdentifier { kind: "m.id.user", user: username },
+        identifier: LoginIdentifier {
+            kind: "m.id.user",
+            user: username,
+        },
         password: password.as_str(),
         initial_device_display_name: "indigo-cp3",
     };
@@ -337,7 +342,11 @@ pub fn parse_login_response(body: &mut Vec<u8>) -> Result<LoginOk, LoginError> {
         }
     };
     token_str.zeroize();
-    Ok(LoginOk { user_id, device_id, access_token: token })
+    Ok(LoginOk {
+        user_id,
+        device_id,
+        access_token: token,
+    })
 }
 
 fn wipe_login_raw(raw: &mut RawLoginResponse) {
@@ -372,7 +381,10 @@ pub fn parse_whoami_response(body: &mut Vec<u8>) -> Result<WhoamiOk, LoginError>
     if user_id.is_empty() {
         return Err(LoginError::MissingField);
     }
-    Ok(WhoamiOk { user_id, device_id: raw.device_id })
+    Ok(WhoamiOk {
+        user_id,
+        device_id: raw.device_id,
+    })
 }
 
 #[cfg(test)]
@@ -407,10 +419,14 @@ mod tests {
 
     #[test]
     fn test_config_rejects_forbidden_hosts_and_bad_input() {
-        for host in ["matrix.org", "sub.matrix.org", "MATRIX.ORG", "localhost", "127.0.0.1"] {
-            let mut bytes = CONFIG_JSON
-                .replace("indigo-hs.test", host)
-                .into_bytes();
+        for host in [
+            "matrix.org",
+            "sub.matrix.org",
+            "MATRIX.ORG",
+            "localhost",
+            "127.0.0.1",
+        ] {
+            let mut bytes = CONFIG_JSON.replace("indigo-hs.test", host).into_bytes();
             let err = parse_test_config(&mut bytes).unwrap_err();
             assert!(
                 matches!(err, LoginError::ForbiddenHost | LoginError::BadConfig),
@@ -418,11 +434,17 @@ mod tests {
             );
         }
         let mut bytes = b"not json".to_vec();
-        assert_eq!(parse_test_config(&mut bytes).unwrap_err(), LoginError::BadConfig);
+        assert_eq!(
+            parse_test_config(&mut bytes).unwrap_err(),
+            LoginError::BadConfig
+        );
         assert!(bytes.iter().all(|&b| b == 0));
         // Oversize input is refused and wiped.
         let mut big = vec![b'a'; MAX_TEST_CONFIG_BYTES + 1];
-        assert_eq!(parse_test_config(&mut big).unwrap_err(), LoginError::TooLarge);
+        assert_eq!(
+            parse_test_config(&mut big).unwrap_err(),
+            LoginError::TooLarge
+        );
         assert!(big.iter().all(|&b| b == 0));
     }
 
@@ -462,10 +484,16 @@ mod tests {
     fn login_response_parses_only_three_fields_and_wipes() {
         let mut body = br#"{"user_id":"@u:indigo-hs.test","device_id":"DEV1","access_token":"syt_cp3_token_abcd1234","home_server":"indigo-hs.test","refresh_token":"should-be-ignored","well_known":{"m.homeserver":{"base_url":"https://indigo-hs.test"}}}"#.to_vec();
         let ok = parse_login_response(&mut body).unwrap();
-        assert!(body.iter().all(|&b| b == 0), "response buffer must be wiped");
+        assert!(
+            body.iter().all(|&b| b == 0),
+            "response buffer must be wiped"
+        );
         assert_eq!(ok.user_id, "@u:indigo-hs.test");
         assert_eq!(ok.device_id, "DEV1");
-        assert_eq!(ok.access_token.expose_for_session(), "syt_cp3_token_abcd1234");
+        assert_eq!(
+            ok.access_token.expose_for_session(),
+            "syt_cp3_token_abcd1234"
+        );
         let dbg = format!("{ok:?}");
         assert!(!dbg.contains("syt_cp3_token_abcd1234"));
         assert!(dbg.contains("redacted"));
@@ -474,26 +502,44 @@ mod tests {
     #[test]
     fn login_response_rejects_errors_and_missing_fields() {
         let mut err = br#"{"errcode":"M_FORBIDDEN","error":"nope"}"#.to_vec();
-        assert_eq!(parse_login_response(&mut err).unwrap_err(), LoginError::MatrixError);
+        assert_eq!(
+            parse_login_response(&mut err).unwrap_err(),
+            LoginError::MatrixError
+        );
         assert!(err.iter().all(|&b| b == 0));
         let mut missing = br#"{"user_id":"@u:indigo-hs.test","device_id":"D"}"#.to_vec();
-        assert_eq!(parse_login_response(&mut missing).unwrap_err(), LoginError::MissingAccessToken);
-        let mut badtoken = br#"{"user_id":"@u:indigo-hs.test","device_id":"D","access_token":"Bearer x y"}"#.to_vec();
-        assert_eq!(parse_login_response(&mut badtoken).unwrap_err(), LoginError::BadToken);
+        assert_eq!(
+            parse_login_response(&mut missing).unwrap_err(),
+            LoginError::MissingAccessToken
+        );
+        let mut badtoken =
+            br#"{"user_id":"@u:indigo-hs.test","device_id":"D","access_token":"Bearer x y"}"#
+                .to_vec();
+        assert_eq!(
+            parse_login_response(&mut badtoken).unwrap_err(),
+            LoginError::BadToken
+        );
         let mut garbage = b"<>{}".to_vec();
-        assert_eq!(parse_login_response(&mut garbage).unwrap_err(), LoginError::BadBody);
+        assert_eq!(
+            parse_login_response(&mut garbage).unwrap_err(),
+            LoginError::BadBody
+        );
         assert!(garbage.iter().all(|&b| b == 0));
     }
 
     #[test]
     fn whoami_response_parses_and_wipes() {
-        let mut body = br#"{"user_id":"@u:indigo-hs.test","device_id":"DEV1","is_guest":false}"#.to_vec();
+        let mut body =
+            br#"{"user_id":"@u:indigo-hs.test","device_id":"DEV1","is_guest":false}"#.to_vec();
         let who = parse_whoami_response(&mut body).unwrap();
         assert!(body.iter().all(|&b| b == 0));
         assert_eq!(who.user_id, "@u:indigo-hs.test");
         assert_eq!(who.device_id.as_deref(), Some("DEV1"));
         let mut err = br#"{"errcode":"M_UNKNOWN_TOKEN"}"#.to_vec();
-        assert_eq!(parse_whoami_response(&mut err).unwrap_err(), LoginError::MatrixError);
+        assert_eq!(
+            parse_whoami_response(&mut err).unwrap_err(),
+            LoginError::MatrixError
+        );
     }
 
     #[test]
@@ -503,7 +549,13 @@ mod tests {
         assert!(host_is_forbidden("matrix.org"));
         assert!(host_is_forbidden("a.matrix.org"));
         assert!(!host_is_forbidden("indigo-hs.test"));
-        assert_eq!(validate_homeserver("indigo-hs.test").unwrap(), "indigo-hs.test");
-        assert_eq!(validate_homeserver("matrix.org").unwrap_err(), LoginError::ForbiddenHost);
+        assert_eq!(
+            validate_homeserver("indigo-hs.test").unwrap(),
+            "indigo-hs.test"
+        );
+        assert_eq!(
+            validate_homeserver("matrix.org").unwrap_err(),
+            LoginError::ForbiddenHost
+        );
     }
 }

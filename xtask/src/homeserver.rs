@@ -1,4 +1,4 @@
-//! Test-homeserver stop, ported from scripts/test-homeserver-stop.sh.
+//! Test-homeserver teardown (`cargo xtask homeserver stop`).
 
 use std::env;
 use std::ffi::OsString;
@@ -73,9 +73,7 @@ pub fn guard_state_dir(root: &Path, state: &Path, prog: &str) -> PathBuf {
     target
 }
 
-/// Byte-for-byte what `sed -n '2,8p' scripts/test-homeserver-stop.sh` prints,
-/// including that script's usage line and its trailing `set -euo pipefail`.
-pub const STOP_HELP: &str = "Stop the throwaway test homeserver and its TLS proxy started by\nscripts/test-homeserver-start.sh. With --purge, delete the state directory\n(ephemeral credentials, database, certificates, logs); only paths under the\nrepo's ignored build/ directory can be removed.\n\n  ./scripts/test-homeserver-stop.sh [--state-dir build/tmp/test-homeserver] [--purge]\nset -euo pipefail\n";
+pub const STOP_HELP: &str = "Stop the throwaway test homeserver and its TLS proxy started by\n`cargo xtask homeserver start`. With --purge, delete the state directory\n(ephemeral credentials, database, certificates, logs); only paths under the\nrepo's ignored build/ directory can be removed.\n\n  cargo xtask homeserver stop [--state-dir build/tmp/test-homeserver] [--purge]\n";
 
 fn kill_cmd(sig: &str, pid: &str) -> bool {
     Command::new("kill")
@@ -124,6 +122,47 @@ pub fn which(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Stop the proxy and homeserver recorded in `state`, optionally purging the
+/// state directory. `quiet` suppresses summary output (used by start's error
+/// cleanup path).
+pub(crate) fn stop_state(state: &Path, purge: bool, quiet: bool) {
+    let sd = lossy(state);
+    if !state.is_dir() {
+        if !quiet {
+            println!("homeserver: no state directory at {sd}");
+        }
+        return;
+    }
+
+    // Stop the proxy first, then the homeserver.
+    stop_pidfile(&state.join("tls-proxy.pid"));
+    let dname = state.join("docker.name");
+    if dname.is_file() {
+        let cname = read_line(&dname);
+        if !cname.is_empty() && which("docker") {
+            let _ = Command::new("docker")
+                .args(["stop", "-t", "10", &cname])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_file(&dname);
+    }
+    stop_pidfile(&state.join("server.pid"));
+    stop_pidfile(&state.join("synapse.pid"));
+    stop_pidfile(&state.join("conduit.pid"));
+
+    if !quiet {
+        println!("homeserver: stopped ({sd})");
+    }
+    if purge {
+        let _ = fs::remove_dir_all(state);
+        if !quiet {
+            println!("homeserver: purged ({sd})");
+        }
+    }
+}
+
 pub fn homeserver_stop(args: &[String]) {
     let root = repo_root();
     let mut state_dir = root.join("build/tmp/test-homeserver");
@@ -153,33 +192,5 @@ pub fn homeserver_stop(args: &[String]) {
         }
     }
     let state = guard_state_dir(&root, &state_dir, "test-homeserver-stop");
-    let sd = lossy(&state);
-    if !state.is_dir() {
-        println!("homeserver: no state directory at {sd}");
-        exit(0);
-    }
-
-    // Stop the proxy first, then the homeserver.
-    stop_pidfile(&state.join("tls-proxy.pid"));
-    let dname = state.join("docker.name");
-    if dname.is_file() {
-        let cname = read_line(&dname);
-        if !cname.is_empty() && which("docker") {
-            let _ = Command::new("docker")
-                .args(["stop", "-t", "10", &cname])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = fs::remove_file(&dname);
-    }
-    stop_pidfile(&state.join("server.pid"));
-    stop_pidfile(&state.join("synapse.pid"));
-    stop_pidfile(&state.join("conduit.pid"));
-
-    println!("homeserver: stopped ({sd})");
-    if purge {
-        let _ = fs::remove_dir_all(&state);
-        println!("homeserver: purged ({sd})");
-    }
+    stop_state(&state, purge, false);
 }

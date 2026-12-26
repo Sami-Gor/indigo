@@ -6,7 +6,7 @@
 # documented local test-only Home visibility patch if not applied.
 #
 # Requires a state dir produced by:
-#   scripts/test-homeserver-start.sh ... ; scripts/test-homeserver-test-config.py
+#   cargo xtask homeserver start ... ; cargo xtask homeserver test-config
 # and the binaries produced by scripts/build-stage3-e2e-aarch64.sh.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -18,10 +18,10 @@ BIN="$ROOT/target/aarch64-unknown-linux-musl/release"
 [ -x "$BIN/indigo-core" ] || { echo "missing $BIN/indigo-core; run scripts/build-stage3-e2e-aarch64.sh" >&2; exit 1; }
 [ -x "$BIN/indigo-net" ] || { echo "missing $BIN/indigo-net; run scripts/build-stage3-e2e-aarch64.sh" >&2; exit 1; }
 [ -s "$STATE/test-config.json" ] || {
-  echo "missing $STATE/test-config.json; run scripts/test-homeserver-start.sh and scripts/test-homeserver-test-config.py" >&2
+  echo "missing $STATE/test-config.json; run cargo xtask homeserver start and cargo xtask homeserver test-config" >&2
   exit 1
 }
-[ -s "$STATE/ca.pem" ] || { echo "missing $STATE/ca.pem (test CA); run scripts/test-homeserver-start.sh" >&2; exit 1; }
+[ -s "$STATE/ca.pem" ] || { echo "missing $STATE/ca.pem (test CA); run cargo xtask homeserver start" >&2; exit 1; }
 
 rm -rf "$OUT"
 mkdir -p "$OUT/initfs-extra/apps" "$OUT/initfs-extra/etc/indigo"
