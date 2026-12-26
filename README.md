@@ -24,6 +24,10 @@ UI that holds no network, data-store or key capability — connected by bounded
 protocol v3 IPC. See [THREAT_MODEL.md](THREAT_MODEL.md) for assets, adversaries
 and residual limits.
 
+## Demo
+
+<!-- Drag and drop demo.mp4 here in the GitHub web editor to upload it and insert the inline video player. -->
+
 ## Architecture
 
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
