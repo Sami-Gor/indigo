@@ -24,6 +24,10 @@ UI that holds no network, data-store or key capability — connected by bounded
 protocol v3 IPC. See [THREAT_MODEL.md](THREAT_MODEL.md) for assets, adversaries
 and residual limits.
 
+## Demo
+
+[![Watch the Indigo Explanation video on Vimeo](https://vumbnail.com/1258045596.jpg)](https://vimeo.com/1258045596)
+
 ## Architecture
 
 | Crate / app | Role | Capabilities (manifest) | Holds / does |
