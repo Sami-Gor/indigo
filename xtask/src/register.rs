@@ -6,7 +6,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -23,28 +23,6 @@ fn arg_error(msg: &str) -> ! {
 fn fail(msg: &str) -> ! {
     eprintln!("register: error: {msg}");
     exit(1)
-}
-
-fn py_repr(v: &str) -> String {
-    let quote = if v.contains('\'') && !v.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut s = String::new();
-    s.push(quote);
-    for c in v.chars() {
-        match c {
-            '\\' => s.push_str("\\\\"),
-            c if c == quote => {
-                s.push('\\');
-                s.push(c);
-            }
-            c => s.push(c),
-        }
-    }
-    s.push(quote);
-    s
 }
 
 extern "C" {
@@ -73,7 +51,7 @@ fn post_json(url: &str, payload: &Value, timeout: f64) -> Result<(u16, Value), S
         .map_err(|e| e.to_string())?
         .next()
         .ok_or_else(|| "no address".to_string())?;
-    let t = Duration::from_secs_f64(timeout.max(0.001));
+    let t = crate::tlshttp::bounded_timeout(timeout)?;
     let mut stream = TcpStream::connect_timeout(&addr, t).map_err(|e| errno_text(&e))?;
     let _ = stream.set_read_timeout(Some(t));
     let _ = stream.set_write_timeout(Some(t));
@@ -202,12 +180,8 @@ pub fn register(args: &[String]) {
                 "--state-dir" => state_dir = Some(v),
                 "--url" => url = Some(v),
                 _ => {
-                    timeout = v.trim().parse::<f64>().unwrap_or_else(|_| {
-                        arg_error(&format!(
-                            "argument --timeout: invalid float value: {}",
-                            py_repr(&v)
-                        ))
-                    })
+                    timeout = crate::tlshttp::parse_timeout(&v)
+                        .unwrap_or_else(|e| arg_error(&format!("argument --timeout: {e}")))
                 }
             }
             i += 1;

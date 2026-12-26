@@ -17,6 +17,45 @@ pub fn errno_text(e: &std::io::Error) -> String {
     format!("[Errno {n}] {}", t.split(" (os error").next().unwrap_or(""))
 }
 
+/// Floor for timeout values in seconds (matches the previous `.max(0.001)`).
+pub const MIN_TIMEOUT_SECS: f64 = 0.001;
+/// Ceiling for timeout values in seconds: one hour.
+pub const MAX_TIMEOUT_SECS: f64 = 3600.0;
+
+/// Validate and bound a timeout in seconds. Non-finite values (NaN/inf) and
+/// negative values are rejected; finite values are clamped to
+/// `MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS` before conversion to `Duration`.
+pub fn bounded_timeout(timeout: f64) -> Result<Duration, String> {
+    if !timeout.is_finite() {
+        return Err("timeout must be a finite number".to_string());
+    }
+    if timeout < 0.0 {
+        return Err("timeout must not be negative".to_string());
+    }
+    Ok(Duration::from_secs_f64(
+        timeout.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
+    ))
+}
+
+/// Parse a `--timeout` CLI value (seconds), rejecting non-numeric, non-finite
+/// and negative values and clamping finite values to the same bounds as
+/// [`bounded_timeout`].
+pub fn parse_timeout(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid float value: '{value}'"))?;
+    if !parsed.is_finite() {
+        return Err(format!("invalid float value: '{value}' (must be finite)"));
+    }
+    if parsed < 0.0 {
+        return Err(format!(
+            "invalid float value: '{value}' (must not be negative)"
+        ));
+    }
+    Ok(parsed.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
+}
+
 /// Loads the CA file. Err carries a message shaped like the Python failure.
 pub fn client_config(ca_path: &str) -> Result<Arc<ClientConfig>, String> {
     let pem = std::fs::read(ca_path).map_err(|e| format!("{}: '{}'", errno_text(&e), ca_path))?;
@@ -53,7 +92,9 @@ fn dechunk(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
+        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
         let line = String::from_utf8_lossy(&b[i..i + j]);
         let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
         if n == 0 {
@@ -79,8 +120,12 @@ pub fn request(
     user_agent: &str,
     timeout: f64,
 ) -> Result<Response, String> {
-    let t = Duration::from_secs_f64(timeout.max(0.001));
-    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
+    let t = bounded_timeout(timeout)?;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, t).map_err(|e| errno_text(&e))?;
     let _ = tcp.set_read_timeout(Some(t));
     let _ = tcp.set_write_timeout(Some(t));
@@ -126,18 +171,81 @@ pub fn request(
             }
         }
     }
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad response")?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("bad response")?;
     let head = String::from_utf8_lossy(&raw[..split]).into_owned();
     let mut rbody = raw[split + 4..].to_vec();
     let content_type = head
         .split("\r\n")
         .skip(1)
-        .find(|l| l.split_once(':').map(|(k, _)| k.trim().eq_ignore_ascii_case("content-type")).unwrap_or(false))
+        .find(|l| {
+            l.split_once(':')
+                .map(|(k, _)| k.trim().eq_ignore_ascii_case("content-type"))
+                .unwrap_or(false)
+        })
         .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
         .unwrap_or_default();
-    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         rbody = dechunk(&rbody);
     }
-    Ok(Response { status, body: rbody, tls_version: version, content_type })
+    Ok(Response {
+        status,
+        body: rbody,
+        tls_version: version,
+        content_type,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timeout_rejects_non_finite_negative_and_garbage() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "1e309", "-1", "-0.5", "abc", "",
+        ] {
+            assert!(parse_timeout(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_timeout_clamps_extremes_and_accepts_normal_values() {
+        assert_eq!(parse_timeout("15").unwrap(), 15.0);
+        assert_eq!(parse_timeout(" 0.5 ").unwrap(), 0.5);
+        assert_eq!(parse_timeout("0").unwrap(), MIN_TIMEOUT_SECS);
+        assert_eq!(parse_timeout("1e300").unwrap(), MAX_TIMEOUT_SECS);
+        assert_eq!(parse_timeout("100000").unwrap(), MAX_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn bounded_timeout_rejects_invalid_and_bounds_finite_values() {
+        assert!(bounded_timeout(f64::NAN).is_err());
+        assert!(bounded_timeout(f64::INFINITY).is_err());
+        assert!(bounded_timeout(f64::NEG_INFINITY).is_err());
+        assert!(bounded_timeout(-0.1).is_err());
+        assert_eq!(bounded_timeout(15.0).unwrap(), Duration::from_secs(15));
+        assert_eq!(
+            bounded_timeout(0.0).unwrap(),
+            Duration::from_secs_f64(MIN_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            bounded_timeout(f64::MAX).unwrap(),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            bounded_timeout(1e300).unwrap(),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
+    }
 }
