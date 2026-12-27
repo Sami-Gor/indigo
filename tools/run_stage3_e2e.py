@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "e2e"))
 sys.path.insert(0, str(ROOT / "tools"))
 import guest  # noqa: E402
+import image_provenance as provenance  # noqa: E402
 
 DEFAULT_STATE = ROOT / "build/tmp/test-homeserver"
 PHASES = [
@@ -171,24 +172,51 @@ def start_untrusted_proxy(state, creds, work):
     return proc, mapping, log_file
 
 def ensure_e2e_image(image, violet, state, no_build):
-    cpio = (image / "initfs.cpio").read_bytes()
-    apps_ok = all(guest.cpio_file_size(cpio, f"apps/{app}") > 0 for app in ("indigo-core", "indigo-net"))
-    manifests_ok = all(f"@{app}\n".encode() in cpio for app in ("indigo-core", "indigo-net"))
-    config_ok = guest.cpio_file_size(cpio, "etc/indigo/test-config.json") > 0
-    if apps_ok and manifests_ok and config_ok:
-        return cpio
+    cpio_path = image / "initfs.cpio"
+    cpio = cpio_path.read_bytes() if cpio_path.is_file() else b""
+    apps_ok = bool(cpio) and all(
+        guest.cpio_file_size(cpio, f"apps/{app}") > 0 for app in ("indigo-core", "indigo-net")
+    )
+    manifests_ok = bool(cpio) and all(
+        f"@{app}\n".encode() in cpio for app in ("indigo-core", "indigo-net")
+    )
+    config_ok = bool(cpio) and guest.cpio_file_size(cpio, "etc/indigo/test-config.json") > 0
+    prov_ok, prov_reason, stamp = provenance.check_stamp(
+        ROOT, "stage3-e2e", image, violet, state=state
+    )
+    if apps_ok and manifests_ok and config_ok and prov_ok:
+        return cpio, stamp
+    problems = []
+    if not apps_ok or not manifests_ok:
+        problems.append("missing E2E apps/manifests")
+    if not config_ok:
+        problems.append("missing test-config")
+    if not prov_ok:
+        problems.append(prov_reason)
+    reason = "; ".join(problems)
     if no_build:
         raise SystemExit(
-            f"{image} does not contain the Stage 3 E2E apps/test-config; run "
+            f"{image} is not a fresh Stage 3 E2E image ({reason}); run "
             "scripts/build-stage3-e2e-aarch64.sh and scripts/package-stage3-e2e-aarch64.sh"
         )
-    log("image lacks the E2E apps; building and packaging Indigo/VioletOS image")
+    log(f"image is stale or incomplete ({reason}); building and packaging Indigo/VioletOS image")
     env = os.environ.copy()
     env["VIOLETOS_DIR"] = str(violet)
     env["TEST_HOMESERVER_STATE"] = str(state)
+    env["INDIGO_IMAGE_DIR"] = str(image)
     subprocess.run(["bash", str(ROOT / "scripts/build-stage3-e2e-aarch64.sh")], env=env, check=True)
     subprocess.run(["bash", str(ROOT / "scripts/package-stage3-e2e-aarch64.sh")], env=env, check=True)
-    return (image / "initfs.cpio").read_bytes()
+    cpio = cpio_path.read_bytes() if cpio_path.is_file() else b""
+    prov_ok, prov_reason, stamp = provenance.check_stamp(
+        ROOT, "stage3-e2e", image, violet, state=state
+    )
+    if not prov_ok:
+        raise SystemExit(f"packaged image provenance check failed: {prov_reason}")
+    if not cpio or not all(
+        guest.cpio_file_size(cpio, f"apps/{app}") > 0 for app in ("indigo-core", "indigo-net")
+    ):
+        raise SystemExit(f"packaged image is missing the Stage 3 E2E apps: {image}")
+    return cpio, stamp
 
 
 VIEWER_HEADER = r'''#!/usr/bin/env python3
@@ -648,8 +676,8 @@ def main():
     parser.add_argument("--no-build", action="store_true", help="never build/package the image")
     args = parser.parse_args()
 
-    image = resolve_image(args.image)
-    violet = Path(os.environ.get("VIOLETOS_DIR", str(image.parents[2])))
+    image = resolve_image(args.image).resolve()
+    violet = Path(os.environ.get("VIOLETOS_DIR", str(image.parents[2]))).resolve()
     os.environ["VIOLETOS_DIR"] = str(violet)
     sys.path.insert(0, str(violet / "tools"))
     sys.path.insert(0, str(violet / "image/packages"))
@@ -657,7 +685,7 @@ def main():
 
     state = Path(args.state_dir)
     cfg, mapping, ca_path, creds = ensure_test_homeserver(state)
-    cpio = ensure_e2e_image(image, violet, state, args.no_build)
+    cpio, provenance_stamp = ensure_e2e_image(image, violet, state, args.no_build)
 
     work = ROOT / "build/e2e"
     logs = Path(args.logs_dir)
@@ -804,6 +832,7 @@ def main():
         # P8 summary output.
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         screenshots = sorted(p.name for p in shots.glob("*.png"))
+        built = provenance_stamp or {}
         summary = {
             "stage": "stage3-e2e",
             "timestamp": stamp,
@@ -812,6 +841,16 @@ def main():
             "scope_note": "Emulator journey only; full Gate 3C handset touch/display/frame-budget and Gate 3D (Wi-Fi/WPA3, radio, battery, USB Diagnostics) remain OPEN.",
             "image_label": "violetos/build/sel4/qemu-aarch64",
             "violetos_pin": (ROOT / "violetos-pin.txt").read_text().strip(),
+            "violetos_built_commit": built.get("violetos_commit", ""),
+            "violetos_built_tree": built.get("violetos_tree", ""),
+            "violetos_built_diff_sha256": built.get("violetos_diff_sha256", ""),
+            "image_provenance": {
+                "indigo_commit": built.get("indigo_commit", ""),
+                "indigo_tree": built.get("indigo_tree", ""),
+                "indigo_diff_sha256": built.get("indigo_diff_sha256", ""),
+                "build_inputs_sha256": built.get("build_inputs_sha256", ""),
+                "artifacts": built.get("artifacts", {}),
+            },
             "phases": [results[pid] for pid, _ in PHASES],
             "screenshots": screenshots,
             "guest_log_scans": log_scans,
@@ -830,6 +869,8 @@ def main():
             "  (handset touch, display, frame-budget) and Gate 3D (real Wi-Fi/WPA3,",
             "  radio, battery, USB Diagnostics) remain **OPEN** (see `tools/e2e/hil.md`).",
             f"- **VioletOS pin:** `{summary['violetos_pin']}`",
+            f"- **VioletOS built commit:** `{summary['violetos_built_commit']}` (tree `{summary['violetos_built_tree']}`)",
+            f"- **Image provenance:** Indigo `{summary['image_provenance']['indigo_commit']}`, inputs `{summary['image_provenance']['build_inputs_sha256']}`",
             f"- **Machine-readable:** `{Path(args.json).name}` (sibling of this file)",
             "",
             "| Phase | What | Result | Evidence |",

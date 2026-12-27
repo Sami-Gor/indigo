@@ -22,7 +22,7 @@ not committed; credentials/tokens/passwords/passphrases are never printed.
 
 | Component | Version / detail |
 | --- | --- |
-| Synapse | `ghcr.io/element-hq/synapse:latest` = **1.167.1** (Python 3.13.18, OpenSSL 3.5.10) |
+| Synapse | `ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550` = **1.167.1** (Python 3.13.18, OpenSSL 3.5.10) |
 | Docker engine | 29.8.0 (Docker Desktop, started with `open -a Docker`; daemon was initially down) |
 | Host TLS proxy / check Python | `$HOME/.local/bin/python3.11` = Python 3.11.16, **OpenSSL 3.5.8** |
 | System Python | 3.9.6 with LibreSSL 2.8.3 (TLS 1.2 max; not used when a Python with OpenSSL 3+ is found) |
@@ -30,7 +30,7 @@ not committed; credentials/tokens/passwords/passphrases are never printed.
 
 Note: `ghcr.io/matrix-org/synapse:latest` is frozen at **1.98.0** (2024) and
 does **not** include simplified Sliding Sync (`experimental_features` has no
-`msc3575_enabled` there). Use `ghcr.io/element-hq/synapse:latest` (or a recent
+`msc3575_enabled` there). Use `ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550` (or a recent
 PyPI `matrix-synapse` in a venv) for a real Sliding Sync test server.
 
 ## Exact commands
@@ -60,7 +60,7 @@ cargo xtask homeserver stop --state-dir build/tmp/test-homeserver --purge
 docker run --rm --name "$DOCKER_NAME" \
   -v "$STATE_DIR:$STATE_DIR" -w "$STATE_DIR" \
   -p "127.0.0.1:8008:8008" \
-  --entrypoint python ghcr.io/element-hq/synapse:latest \
+  --entrypoint python ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550 \
   -m synapse.app.homeserver -c "$STATE_DIR/homeserver.yaml"
 ```
 
@@ -365,7 +365,7 @@ binaries use `/etc/indigo/test-config.json` + `/etc/ssl/certs`.
 - `homeserver start`:
   - Docker mode (`--docker` / `TEST_HOMESERVER_DOCKER=1`,
     `TEST_HOMESERVER_DOCKER_IMAGE`, default
-    `ghcr.io/element-hq/synapse:latest`; state dir bind-mounted at the same
+    `ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550`; state dir bind-mounted at the same
     absolute path; loopback publish; container name recorded for stop).
   - native TCP/TLS probes (rustls, TLS 1.3) replace the Python checks.
 - `homeserver stop`: stops the Docker container if `docker.name`

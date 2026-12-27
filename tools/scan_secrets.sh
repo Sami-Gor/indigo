@@ -2,7 +2,8 @@
 set -euo pipefail
 
 mode="${1:-history}"
-image="ghcr.io/gitleaks/gitleaks:v8.28.0"
+# gitleaks v8.28.0, pinned to its immutable multi-arch index digest.
+image="ghcr.io/gitleaks/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854"
 
 case "$mode" in
   history)

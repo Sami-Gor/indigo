@@ -190,7 +190,7 @@ Run from the Indigo worktree root.
 ### Synapse (Docker image, native binary, or venv install)
 
 ```sh
-# Option A: Docker container (validated with ghcr.io/element-hq/synapse:latest
+# Option A: Docker container (validated with ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
 # = Synapse 1.167.1; start Docker Desktop first, e.g. `open -a Docker`)
 TEST_HOMESERVER_DOCKER=1 \
   cargo xtask homeserver start --docker --implementation synapse --name indigo-hs.test
@@ -200,7 +200,7 @@ cargo xtask homeserver start --implementation synapse --name indigo-hs.test
 ```
 
 Note: `ghcr.io/matrix-org/synapse:latest` is frozen at 1.98.0 and lacks
-simplified Sliding Sync; use `ghcr.io/element-hq/synapse:latest` (or the
+simplified Sliding Sync; use `ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550` (or the
 venv pip install) for Sliding Sync tests. In Docker mode the state directory
 is bind-mounted at the same absolute path and Synapse listens on `0.0.0.0`
 inside the container, published only to `127.0.0.1` on the host

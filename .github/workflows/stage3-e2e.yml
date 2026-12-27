@@ -28,6 +28,8 @@ env:
   VIOLET_EMULATOR_ACCEL: tcg
   VIOLETOS_REPO: https://github.com/Immortal-Protocols/VioletOS.git
   TEST_HOMESERVER_DOCKER: "1"
+  # Synapse v1.167.1, pinned to its immutable multi-arch index digest.
+  TEST_HOMESERVER_DOCKER_IMAGE: ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
   # Match VioletOS's own CI: skip heavy open apps and disable release LTO.
   VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,chopper
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -169,7 +171,7 @@ jobs:
 
       - name: Upload Stage 3 E2E evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage3-e2e-evidence
           path: |

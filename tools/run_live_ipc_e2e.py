@@ -41,6 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools/e2e"))
 sys.path.insert(0, str(ROOT / "tools"))
 import guest  # noqa: E402
+import image_provenance as provenance  # noqa: E402
 
 PHASES = [
     ("L1", "core starts + publishes initial ViewModel"),
@@ -168,17 +169,27 @@ def ensure_live_image(image, violet, no_build):
     cpio_path = image / "initfs.cpio"
     cpio = cpio_path.read_bytes() if cpio_path.is_file() else b""
     problem = validate_live_image(cpio) if cpio else "missing initfs.cpio"
-    if problem is None:
-        return cpio
+    prov_ok, prov_reason, stamp = provenance.check_stamp(
+        ROOT, "stage3-live-ipc", image, violet
+    )
+    if problem is None and prov_ok:
+        return cpio, stamp
+    reasons = []
+    if problem is not None:
+        reasons.append(problem)
+    if not prov_ok:
+        reasons.append(prov_reason)
+    reason = "; ".join(reasons)
     if no_build:
         raise SystemExit(
-            f"{image} is not a live-IPC image ({problem}); run "
+            f"{image} is not a fresh live-IPC image ({reason}); run "
             "scripts/build-stage3-live-ipc-aarch64.sh and "
             "scripts/package-stage3-live-ipc-aarch64.sh"
         )
-    log(f"image is not the live-IPC image ({problem}); building and packaging")
+    log(f"image is stale or not the live-IPC image ({reason}); building and packaging")
     env = os.environ.copy()
     env["VIOLETOS_DIR"] = str(violet)
+    env["INDIGO_IMAGE_DIR"] = str(image)
     subprocess.run(
         ["bash", str(ROOT / "scripts/build-stage3-live-ipc-aarch64.sh")],
         env=env,
@@ -193,7 +204,12 @@ def ensure_live_image(image, violet, no_build):
     problem = validate_live_image(cpio)
     if problem is not None:
         raise SystemExit(f"packaged image is not a live-IPC image: {problem}")
-    return cpio
+    prov_ok, prov_reason, stamp = provenance.check_stamp(
+        ROOT, "stage3-live-ipc", image, violet
+    )
+    if not prov_ok:
+        raise SystemExit(f"packaged image provenance check failed: {prov_reason}")
+    return cpio, stamp
 
 
 VIEWER_HEADER = r'''#!/usr/bin/env python3
@@ -374,14 +390,14 @@ def main():
     parser.add_argument("--no-build", action="store_true", help="never build/package the image")
     args = parser.parse_args()
 
-    image = resolve_image(args.image)
-    violet = Path(os.environ.get("VIOLETOS_DIR", str(image.parents[2])))
+    image = resolve_image(args.image).resolve()
+    violet = Path(os.environ.get("VIOLETOS_DIR", str(image.parents[2]))).resolve()
     os.environ["VIOLETOS_DIR"] = str(violet)
     sys.path.insert(0, str(violet / "tools"))
     sys.path.insert(0, str(violet / "image/packages"))
     sys.path.insert(0, str(violet / "targets/qemu"))
 
-    cpio = ensure_live_image(image, violet, args.no_build)
+    cpio, provenance_stamp = ensure_live_image(image, violet, args.no_build)
     work = ROOT / "build/e2e/live-ipc"
     logs = Path(args.logs_dir)
     work.mkdir(parents=True, exist_ok=True)
@@ -484,6 +500,7 @@ def main():
     )
 
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    built = provenance_stamp or {}
     summary = {
         "stage": "live-ipc-e2e",
         "timestamp": stamp,
@@ -492,6 +509,16 @@ def main():
         "scope_note": "Two-process live IPC emulator journey only; full Gate 3C (handset touch/display/frame-budget), Gate 3D and all hardware validation remain OPEN.",
         "image_label": "violetos/build/sel4/qemu-aarch64",
         "violetos_pin": (ROOT / "violetos-pin.txt").read_text().strip(),
+        "violetos_built_commit": built.get("violetos_commit", ""),
+        "violetos_built_tree": built.get("violetos_tree", ""),
+        "violetos_built_diff_sha256": built.get("violetos_diff_sha256", ""),
+        "image_provenance": {
+            "indigo_commit": built.get("indigo_commit", ""),
+            "indigo_tree": built.get("indigo_tree", ""),
+            "indigo_diff_sha256": built.get("indigo_diff_sha256", ""),
+            "build_inputs_sha256": built.get("build_inputs_sha256", ""),
+            "artifacts": built.get("artifacts", {}),
+        },
         "phases": [results[pid] for pid, _ in PHASES],
         "processes": pids,
         "markers": markers,
@@ -511,6 +538,8 @@ def main():
         "  (handset touch, display, frame-budget), Gate 3D and all hardware",
         "  validation remain **OPEN** (see `tools/e2e/hil.md`).",
         f"- **VioletOS pin:** `{summary['violetos_pin']}`",
+        f"- **VioletOS built commit:** `{summary['violetos_built_commit']}` (tree `{summary['violetos_built_tree']}`)",
+        f"- **Image provenance:** Indigo `{summary['image_provenance']['indigo_commit']}`, inputs `{summary['image_provenance']['build_inputs_sha256']}`",
         f"- **Processes:** core pid `{pids.get('core_started', '?')}` (exit pid `{pids.get('core_exited', '?')}`), UI pid `{pids.get('ui_started', '?')}` (exit pid `{pids.get('ui_exited', '?')}`) — two separate processes",
         f"- **Machine-readable:** `{Path(args.json).name}` (sibling of this file)",
         "",

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.19.0@sha256:b6afd42430b15f2d2a4c5a02b919e98a525b785b1aaff16747d2f623364e39b6
 #
 # Indigo Stage 1/2 build environment: pinned Rust 1.98.1 with the
 # aarch64-unknown-linux-musl target, the same pinned LLVM/clang 18.1.8 C tools
@@ -28,6 +28,8 @@ FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e79042
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG RUST_VERSION=1.98.1
+# SHA-256 of https://sh.rustup.rs (rustup-init.sh) fetched 2026-12-27.
+ARG RUSTUP_INIT_SHA256=ebecdaf415e016c8f33721c5f8fddcd6bfb50e35a571113ff581baa9de4283a1
 # SHA-256 of the two VioletOS files the Stage 1 build reads, at violetos-pin.txt
 # (23da419e3160384100f50df33b4c36ab7ba1661a). The named build context
 # "violetos" must point at a VioletOS checkout at that commit:
@@ -91,7 +93,8 @@ RUN set -eux; \
 
 # Exact Rust toolchain + the two targets declared in rust-toolchain.toml.
 # --profile minimal keeps rustdoc/clippy out; the exact version, not a channel.
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init.sh" | sha256sum -c - \
  && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain none \
  && rustup toolchain install "${RUST_VERSION}" --profile minimal \
       --target aarch64-unknown-linux-musl \
