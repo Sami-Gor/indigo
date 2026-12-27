@@ -1,7 +1,8 @@
 //! Shared QEMU guest-runner harness for `cargo xtask probe`, `stage1` and
 //! `stage2-cp1`..`stage2-cp4` (legacy alias: `cargo xtask run <kind> [image-dir]`).
 //!
-//! Ported from run_probe.py, run_stage1.py and run_stage2_cp{1,2,3,4}.py. The
+//! Ported from the retired root Python runners run_probe.py, run_stage1.py and
+//! run_stage2_cp{1,2,3,4}.py. The
 //! host-side logic is Rust: argument handling, image and initfs checks,
 //! VioletOS home_grid tile ordering and icon geometry, viewer generation,
 //! persistent-disk setup, retries, and the post-boot log comparisons and

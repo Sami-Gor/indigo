@@ -3,8 +3,8 @@
 This document records the Stage 1 build environment (Dockerfile and
 `scripts/ci/`), the reproducible cross-platform build wrapper, the macOS vs
 container Stage 1 binary comparison (now bit-identical), the Stage 1 runner
-timing (`cargo xtask stage1`, formerly `run_stage1.py`), and what the ARM64 CI
-workflow assumes. Measurements below were taken
+timing (`cargo xtask stage1`, which replaced the retired root Python runner),
+and what the ARM64 CI workflow assumes. Measurements below were taken
 on 2026-12-22 at Indigo base commit (pre-rewrite commit, no longer available; worktree HEAD was also a pre-rewrite commit, no longer available on
 branch `ci-repro`) with the VioletOS reference checkout at
 `23da419e3160384100f50df33b4c36ab7ba1661a`. Stage 1 sources are unchanged from
@@ -479,7 +479,7 @@ Validated locally on macOS arm64:
   Docker Desktop's Linux VM on macOS arm64). The Dockerfile's LLVM tarball
   download depends on the GitHub release URL staying available (content is
   SHA-256 pinned).
-- `cargo xtask stage1` (formerly `run_stage1.py`) timings with the new Stage 1
+- `cargo xtask stage1` timings with the new Stage 1
   binaries (F1 timings carried over), and HVF-accelerated QEMU timing on macOS
   (`VIOLET_EMULATOR_ACCEL` was
   unset, so both timings are TCG).
