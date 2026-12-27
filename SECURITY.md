@@ -96,8 +96,8 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   in `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect
   indigo-net`, `ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
   (`caps:` empty, `ipc: connect indigo-core`). The live-IPC QEMU image
-  (`scripts/build-stage3-live-ipc-aarch64.sh` +
-  `scripts/package-stage3-live-ipc-aarch64.sh`) packages those manifests with
+  (`cargo xtask build stage3-live-ipc` +
+  `cargo xtask package stage3-live-ipc`) packages those manifests with
   `indigo-core-live` as `/apps/indigo-core` and `indigo-ui-live` as
   `/apps/indigo-ui`; existing Stage 1/CP/Stage 3 E2E and 3C fixture image
   manifests are unchanged so those images remain valid.
