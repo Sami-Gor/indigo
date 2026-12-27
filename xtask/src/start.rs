@@ -13,10 +13,16 @@ use std::process::{exit, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::homeserver::{guard_state_dir, read_line, stop_state};
+use crate::homeserver::{guard_state_dir, stop_state};
+use crate::pidfile::{read_pidfile, PidFileError};
 use crate::repo_root;
 
-const START_HELP: &str = "Start a throwaway Synapse or Conduit test homeserver plus a TLS proxy for\nIndigo/VioletOS QEMU tests. All state (random credentials, config secrets,\nlocal CA and server certificate, database, logs) goes under an ignored\nbuild/ path, mode 0700/0600. Secrets are generated fresh per run and are\nnever printed: never commit the state directory, never paste its contents.\n\n  cargo xtask homeserver start [--implementation synapse|conduit] \\\n      [--name indigo-hs.test] [--http-port 8008] [--tls-port 8448] \\\n      [--state-dir build/tmp/test-homeserver] [--force] [--prepare-only]\n\nSynapse: set SYNAPSE_BIN to an existing synapse_homeserver binary; set\nTEST_HOMESERVER_DOCKER=1 to run a container image (default\nghcr.io/element-hq/synapse:latest, override with TEST_HOMESERVER_DOCKER_IMAGE;\nthe state dir is bind-mounted at the same absolute path); an existing\n<state-dir>/venv/bin/synapse_homeserver or synapse_homeserver on PATH is\nused too.\n";
+/// Digest-pinned Synapse image used by Docker-mode test homeservers. The
+/// version tag is kept alongside the immutable index digest; override only
+/// with another digest-pinned reference via TEST_HOMESERVER_DOCKER_IMAGE.
+pub(crate) const DEFAULT_SYNAPSE_IMAGE: &str = "ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550";
+
+const START_HELP: &str = "Start a throwaway Synapse or Conduit test homeserver plus a TLS proxy for\nIndigo/VioletOS QEMU tests. All state (random credentials, config secrets,\nlocal CA and server certificate, database, logs) goes under an ignored\nbuild/ path, mode 0700/0600. Secrets are generated fresh per run and are\nnever printed: never commit the state directory, never paste its contents.\n\n  cargo xtask homeserver start [--implementation synapse|conduit] \\\n      [--name indigo-hs.test] [--http-port 8008] [--tls-port 8448] \\\n      [--state-dir build/tmp/test-homeserver] [--force] [--prepare-only]\n\nSynapse: set SYNAPSE_BIN to an existing synapse_homeserver binary; set\nTEST_HOMESERVER_DOCKER=1 to run a container image (default\nghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550,\noverride with TEST_HOMESERVER_DOCKER_IMAGE; the state dir is bind-mounted at\nthe same absolute path); an existing\n<state-dir>/venv/bin/synapse_homeserver or synapse_homeserver on PATH is\nused too.\n";
 
 fn lossy(p: &Path) -> String {
     p.to_string_lossy().into_owned()
@@ -57,10 +63,14 @@ fn command_v(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn kill0(pid: &str) -> bool {
+fn kill0(pid: i32) -> bool {
+    // Defense in depth: never probe pid 0/1 or a negative pid.
+    if pid <= 1 {
+        return false;
+    }
     Command::new("kill")
         .arg("-0")
-        .arg(pid)
+        .arg(pid.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -292,15 +302,25 @@ pub fn homeserver_start(args: &[String]) {
         state: state.clone(),
     };
 
-    // Refuse to double-start if a recorded process is still alive.
+    // Refuse to double-start if a recorded process is still alive. Invalid or
+    // symlinked pidfiles fail closed instead of reaching kill.
     for pidfile in ["server.pid", "tls-proxy.pid"] {
         let pf = state.join(pidfile);
-        if pf.is_file() {
-            let pid = read_line(&pf);
-            if !pid.is_empty() && kill0(&pid) {
+        match read_pidfile(&pf) {
+            Ok(pid) if kill0(pid) => {
                 eprintln!(
                     "test-homeserver-start: process {pid} ({}) is still running; stop it first",
                     lossy(&pf)
+                );
+                exit(1);
+            }
+            Ok(_) => {}
+            Err(PidFileError::Missing) => {}
+            Err(e) => {
+                eprintln!(
+                    "test-homeserver-start: invalid pidfile {}: {}",
+                    lossy(&pf),
+                    e.as_str()
                 );
                 exit(1);
             }
@@ -344,7 +364,7 @@ pub fn homeserver_start(args: &[String]) {
     }
 
     let docker_image = nonempty_env("TEST_HOMESERVER_DOCKER_IMAGE")
-        .unwrap_or_else(|| "ghcr.io/element-hq/synapse:latest".into());
+        .unwrap_or_else(|| DEFAULT_SYNAPSE_IMAGE.to_string());
     let mut docker_name = String::new();
     if docker {
         if command_v("docker").is_none() {
@@ -411,8 +431,11 @@ pub fn homeserver_start(args: &[String]) {
             ready = true;
             break;
         }
-        let spid = read_line(&server_pid_path);
-        if !kill0(&spid) {
+        let server_alive = match read_pidfile(&server_pid_path) {
+            Ok(pid) => kill0(pid),
+            Err(_) => false,
+        };
+        if !server_alive {
             eprintln!(
                 "test-homeserver-start: homeserver exited during startup; see {}",
                 lossy(&log_file)
@@ -502,4 +525,20 @@ pub fn homeserver_start(args: &[String]) {
     );
     println!("stop: cargo xtask homeserver stop --state-dir {sd} [--purge]");
     exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_synapse_image_is_digest_pinned() {
+        let (name, digest) = DEFAULT_SYNAPSE_IMAGE
+            .split_once("@sha256:")
+            .expect("default Synapse image must carry an immutable digest");
+        assert_eq!(name, "ghcr.io/element-hq/synapse:v1.167.1");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!DEFAULT_SYNAPSE_IMAGE.ends_with(":latest"));
+    }
 }

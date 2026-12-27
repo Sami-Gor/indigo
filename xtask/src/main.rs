@@ -19,8 +19,10 @@ use std::process::{exit, Command};
 mod check;
 mod cp3;
 mod cp4;
+mod fsutil;
 mod homeserver;
 mod package;
+mod pidfile;
 mod prepare;
 mod probe;
 mod register;
@@ -198,7 +200,7 @@ fn build(stage: &Stage) {
     let lld = sys.join("lib/rustlib/aarch64-apple-darwin/bin/rust-lld");
 
     let build_dir = root.join("build");
-    fs::create_dir_all(&build_dir).unwrap_or_else(|e| fail(&format!("mkdir build: {e}")));
+    fsutil::create_dir_all_700(&build_dir).unwrap_or_else(|e| fail(&format!("mkdir build: {e}")));
     let seal = build_dir.join("relro-seal.o");
 
     run(

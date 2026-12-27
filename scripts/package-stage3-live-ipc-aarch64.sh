@@ -50,3 +50,7 @@ VIOLET_INITFS_EXTRA="$OUT/initfs-extra" \
 VIOLET_OPEN_EXTRA_APPS="$OUT/extra-apps" \
 env PATH="$VMAKE_PATH" \
   make qemu-image
+
+IMAGE_DIR="${INDIGO_IMAGE_DIR:-$(pwd)/build/sel4/qemu-aarch64}"
+python3 "$ROOT/tools/image_provenance.py" write \
+  --kind stage3-live-ipc --repo "$ROOT" --violet "$(pwd)" --image "$IMAGE_DIR"

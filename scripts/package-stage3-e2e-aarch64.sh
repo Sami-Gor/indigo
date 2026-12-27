@@ -22,6 +22,7 @@ BIN="$ROOT/target/aarch64-unknown-linux-musl/release"
   exit 1
 }
 [ -s "$STATE/ca.pem" ] || { echo "missing $STATE/ca.pem (test CA); run cargo xtask homeserver start" >&2; exit 1; }
+STATE="$(cd "$STATE" && pwd)"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/initfs-extra/apps" "$OUT/initfs-extra/etc/indigo"
@@ -50,3 +51,7 @@ VIOLET_OPEN_EXTRA_APPS="$ROOT/stage1-apps" \
 VIOLET_SSL_CERTS="$STATE/ca.pem" \
 env PATH="$VMAKE_PATH" \
   make qemu-image
+
+IMAGE_DIR="${INDIGO_IMAGE_DIR:-$(pwd)/build/sel4/qemu-aarch64}"
+python3 "$ROOT/tools/image_provenance.py" write \
+  --kind stage3-e2e --repo "$ROOT" --violet "$(pwd)" --state "$STATE" --image "$IMAGE_DIR"

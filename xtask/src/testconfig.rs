@@ -125,16 +125,12 @@ fn chmod(p: &Path, mode: u32) {
 /// write_private(): parent dirs created and chmod 0700, temp file, chmod, rename.
 fn write_private(path: &Path, text: &str, mode: u32) {
     let parent = path.parent().unwrap_or(Path::new("."));
-    if !parent.is_dir() {
-        // Path.mkdir(parents=True, exist_ok=True): mode 0o700 masked by umask.
-        fs::create_dir_all(parent).unwrap_or_else(|e| {
-            uncaught(
-                "OSError",
-                &format!("{}: '{}'", tlshttp::errno_text(&e), parent.display()),
-            )
-        });
-        chmod(parent, 0o700);
-    }
+    crate::fsutil::create_dir_all_700(parent).unwrap_or_else(|e| {
+        uncaught(
+            "OSError",
+            &format!("{}: '{}'", tlshttp::errno_text(&e), parent.display()),
+        )
+    });
     chmod(parent, 0o700);
     let name = path
         .file_name()

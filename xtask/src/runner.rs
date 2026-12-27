@@ -616,12 +616,12 @@ fn rand_hex() -> String {
     bytes.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Private temporary directory, removed by the caller.
+/// Private temporary directory (mode 0o700), removed by the caller.
 fn temp_dir() -> PathBuf {
     let base = std::env::temp_dir();
     for _ in 0..100 {
         let path = base.join(format!("indigo-runner-{}", rand_hex()));
-        if fs::create_dir(&path).is_ok() {
+        if crate::fsutil::create_dir_700(&path).is_ok() {
             return path;
         }
     }
@@ -931,7 +931,7 @@ fn one_boot(
 ) -> i32 {
     let tmp = temp_dir();
     let image = tmp.join("image");
-    fs::create_dir(&image).unwrap_or_else(|e| die(&format!("xtask: {e}")));
+    crate::fsutil::create_dir_700(&image).unwrap_or_else(|e| die(&format!("xtask: {e}")));
     for name in ["qemu64.bin", "qemu64.json", "initfs.cpio"] {
         let _ = std::os::unix::fs::symlink(resolve(&image_arg.join(name)), image.join(name));
     }
@@ -983,7 +983,8 @@ fn two_boot(
         cfg = serde_json::from_str(&read_lossy(&config_path))
             .unwrap_or_else(|e| die(&format!("json error: {e}")));
     }
-    let _ = fs::create_dir_all(&persist);
+    crate::fsutil::create_dir_all_700(&persist)
+        .unwrap_or_else(|e| die(&format!("xtask: cannot create {}: {e}", persist.display())));
     for name in ["qemu64.bin", "qemu64.json", "initfs.cpio"] {
         let link = persist.join(name);
         remove_if_present(&link);
@@ -1703,6 +1704,15 @@ mod tests {
             "['crypto/matrix-sdk-crypto.sqlite3', 'long-hash', 'session.enc']"
         );
         assert!(parse_file_lines("", "boot1_file").is_empty());
+    }
+
+    #[test]
+    fn temp_dir_has_exact_0700_mode() {
+        let dir = temp_dir();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]

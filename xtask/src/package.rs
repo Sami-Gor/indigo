@@ -88,7 +88,7 @@ fn cp(src: &Path, dst: &Path) {
 }
 
 fn mkdir_p(p: &Path) {
-    if let Err(e) = fs::create_dir_all(p) {
+    if let Err(e) = crate::fsutil::create_dir_all_700(p) {
         eprintln!("mkdir: {}: {}", lossy(p), os_reason(&e));
         exit(1);
     }
@@ -215,6 +215,7 @@ pub fn package(stage: &str) {
         }
         PackageKind::Stage1 => {
             let extra = root.join("initfs-extra-stage1");
+            mkdir_p(&extra);
             mkdir_p(&extra.join("apps"));
             cp(
                 &release_bin(&root, "indigo-core"),
@@ -233,6 +234,7 @@ pub fn package(stage: &str) {
         }
         PackageKind::Cp2 => {
             let out = root.join("build/cp2");
+            mkdir_p(&out);
             mkdir_p(&out.join("initfs-extra/apps"));
             mkdir_p(&out.join("initfs-extra/etc/indigo"));
             cp(
@@ -274,6 +276,7 @@ pub fn package(stage: &str) {
                 None => root.join("build/tmp/test-homeserver"),
             };
             let out = root.join("build").join(cpn);
+            mkdir_p(&out);
             mkdir_p(&out.join("initfs-extra/apps"));
             mkdir_p(&out.join("initfs-extra/etc/indigo"));
             cp(

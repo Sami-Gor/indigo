@@ -8,6 +8,7 @@ use std::process::{exit, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+use crate::pidfile::{read_pidfile, PidFileError};
 use crate::{fail, repo_root};
 
 fn lossy(p: &Path) -> String {
@@ -75,10 +76,14 @@ pub fn guard_state_dir(root: &Path, state: &Path, prog: &str) -> PathBuf {
 
 pub const STOP_HELP: &str = "Stop the throwaway test homeserver and its TLS proxy started by\n`cargo xtask homeserver start`. With --purge, delete the state directory\n(ephemeral credentials, database, certificates, logs); only paths under the\nrepo's ignored build/ directory can be removed.\n\n  cargo xtask homeserver stop [--state-dir build/tmp/test-homeserver] [--purge]\n";
 
-fn kill_cmd(sig: &str, pid: &str) -> bool {
+fn kill_cmd(sig: &str, pid: i32) -> bool {
+    // Defense in depth: never signal pid 0/1 or a negative pid.
+    if pid <= 1 {
+        return false;
+    }
     Command::new("kill")
         .arg(sig)
-        .arg(pid)
+        .arg(pid.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -86,9 +91,9 @@ fn kill_cmd(sig: &str, pid: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Reads a pid file the way pid="$(cat file)" does: trailing newlines stripped.
-pub fn read_line(pidfile: &Path) -> String {
-    let mut s = fs::read(pidfile)
+/// Reads a non-pid file the way pid="$(cat file)" does: trailing newlines stripped.
+fn read_line(path: &Path) -> String {
+    let mut s = fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
     while s.ends_with('\n') {
@@ -97,23 +102,27 @@ pub fn read_line(pidfile: &Path) -> String {
     s
 }
 
-pub fn stop_pidfile(pidfile: &Path) {
-    if !pidfile.is_file() {
-        return;
-    }
-    let pid = read_line(pidfile);
-    if !pid.is_empty() && kill_cmd("-0", &pid) {
-        kill_cmd("-TERM", &pid);
+/// Stop the process recorded in `pidfile`, if any. Invalid or symlinked
+/// pidfiles return a typed error and are never passed to `kill`.
+pub fn stop_pidfile(pidfile: &Path) -> Result<(), PidFileError> {
+    let pid = match read_pidfile(pidfile) {
+        Ok(pid) => pid,
+        Err(PidFileError::Missing) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if kill_cmd("-0", pid) {
+        kill_cmd("-TERM", pid);
         let mut n = 0;
-        while n < 50 && kill_cmd("-0", &pid) {
+        while n < 50 && kill_cmd("-0", pid) {
             sleep(Duration::from_millis(200));
             n += 1;
         }
-        if kill_cmd("-0", &pid) {
-            kill_cmd("-KILL", &pid);
+        if kill_cmd("-0", pid) {
+            kill_cmd("-KILL", pid);
         }
     }
     let _ = fs::remove_file(pidfile);
+    Ok(())
 }
 
 pub fn which(name: &str) -> bool {
@@ -134,8 +143,11 @@ pub(crate) fn stop_state(state: &Path, purge: bool, quiet: bool) {
         return;
     }
 
-    // Stop the proxy first, then the homeserver.
-    stop_pidfile(&state.join("tls-proxy.pid"));
+    // Stop the proxy first, then the homeserver. Never pass an invalid or
+    // symlinked pidfile to kill; report its static error code instead.
+    if let Err(e) = stop_pidfile(&state.join("tls-proxy.pid")) {
+        eprintln!("homeserver: refusing invalid tls-proxy.pid: {}", e.as_str());
+    }
     let dname = state.join("docker.name");
     if dname.is_file() {
         let cname = read_line(&dname);
@@ -148,9 +160,11 @@ pub(crate) fn stop_state(state: &Path, purge: bool, quiet: bool) {
         }
         let _ = fs::remove_file(&dname);
     }
-    stop_pidfile(&state.join("server.pid"));
-    stop_pidfile(&state.join("synapse.pid"));
-    stop_pidfile(&state.join("conduit.pid"));
+    for name in ["server.pid", "synapse.pid", "conduit.pid"] {
+        if let Err(e) = stop_pidfile(&state.join(name)) {
+            eprintln!("homeserver: refusing invalid {name}: {}", e.as_str());
+        }
+    }
 
     if !quiet {
         println!("homeserver: stopped ({sd})");
