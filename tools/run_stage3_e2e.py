@@ -39,11 +39,10 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "e2e"))
-sys.path.insert(0, str(ROOT / "tools"))
 import guest  # noqa: E402
-import image_provenance as provenance  # noqa: E402
 
 DEFAULT_STATE = ROOT / "build/tmp/test-homeserver"
+STAMP_NAME = "indigo-image-provenance.json"
 PHASES = [
     ("P1", "first boot"),
     ("P2", "session create"),
@@ -91,6 +90,39 @@ def xtask_binary():
     if not exe.is_file():
         raise RuntimeError(f"xtask binary not found at {exe}")
     return str(exe)
+
+
+def provenance_check(image, kind, violet, state=None):
+    """Verify the image provenance stamp with `cargo xtask provenance verify`.
+
+    Returns (ok, static_reason, existing_stamp). Never prints secret data.
+    """
+    xtask = xtask_binary()
+    cmd = [
+        xtask, "provenance", "verify", "--kind", kind, "--repo", str(ROOT),
+        "--violet", str(violet), "--image", str(image),
+    ]
+    if state is not None:
+        cmd += ["--state", str(Path(state).resolve())]
+    proc = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True)
+    stamp = None
+    stamp_path = image / STAMP_NAME
+    if stamp_path.is_file():
+        try:
+            data = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                stamp = data
+        except (OSError, ValueError):
+            pass
+    if proc.returncode == 0:
+        return True, "", stamp
+    reason = proc.stderr.strip() or "provenance check failed"
+    prefix = "image-provenance: "
+    if reason.startswith(prefix):
+        reason = reason[len(prefix):]
+    if reason.startswith("stale image: "):
+        reason = reason[len("stale image: "):]
+    return False, reason, stamp
 
 
 def free_port():
@@ -181,9 +213,7 @@ def ensure_e2e_image(image, violet, state, no_build):
         f"@{app}\n".encode() in cpio for app in ("indigo-core", "indigo-net")
     )
     config_ok = bool(cpio) and guest.cpio_file_size(cpio, "etc/indigo/test-config.json") > 0
-    prov_ok, prov_reason, stamp = provenance.check_stamp(
-        ROOT, "stage3-e2e", image, violet, state=state
-    )
+    prov_ok, prov_reason, stamp = provenance_check(image, "stage3-e2e", violet, state=state)
     if apps_ok and manifests_ok and config_ok and prov_ok:
         return cpio, stamp
     problems = []
@@ -197,19 +227,18 @@ def ensure_e2e_image(image, violet, state, no_build):
     if no_build:
         raise SystemExit(
             f"{image} is not a fresh Stage 3 E2E image ({reason}); run "
-            "scripts/build-stage3-e2e-aarch64.sh and scripts/package-stage3-e2e-aarch64.sh"
+            "cargo xtask build stage3-e2e and cargo xtask package stage3-e2e"
         )
     log(f"image is stale or incomplete ({reason}); building and packaging Indigo/VioletOS image")
     env = os.environ.copy()
     env["VIOLETOS_DIR"] = str(violet)
-    env["TEST_HOMESERVER_STATE"] = str(state)
+    env["TEST_HOMESERVER_STATE"] = str(Path(state).resolve())
     env["INDIGO_IMAGE_DIR"] = str(image)
-    subprocess.run(["bash", str(ROOT / "scripts/build-stage3-e2e-aarch64.sh")], env=env, check=True)
-    subprocess.run(["bash", str(ROOT / "scripts/package-stage3-e2e-aarch64.sh")], env=env, check=True)
+    xtask = xtask_binary()
+    subprocess.run([xtask, "build", "stage3-e2e"], cwd=str(ROOT), env=env, check=True)
+    subprocess.run([xtask, "package", "stage3-e2e"], cwd=str(ROOT), env=env, check=True)
     cpio = cpio_path.read_bytes() if cpio_path.is_file() else b""
-    prov_ok, prov_reason, stamp = provenance.check_stamp(
-        ROOT, "stage3-e2e", image, violet, state=state
-    )
+    prov_ok, prov_reason, stamp = provenance_check(image, "stage3-e2e", violet, state=state)
     if not prov_ok:
         raise SystemExit(f"packaged image provenance check failed: {prov_reason}")
     if not cpio or not all(

@@ -132,12 +132,12 @@ jobs:
       - name: Build Indigo Stage 3 E2E apps
         env:
           VIOLETOS_DIR: ${{ runner.temp }}/violetos
-        run: bash scripts/build-stage3-e2e-aarch64.sh
+        run: cargo xtask build stage3-e2e
 
       - name: Package Stage 3 E2E Indigo apps into the VioletOS image
         env:
           VIOLETOS_DIR: ${{ runner.temp }}/violetos
-        run: bash scripts/package-stage3-e2e-aarch64.sh
+        run: cargo xtask package stage3-e2e
 
       - name: Run Stage 3 E2E journey (headless emulator)
         run: |
@@ -153,12 +153,12 @@ jobs:
       - name: Build live-IPC UI/core apps
         env:
           VIOLETOS_DIR: ${{ runner.temp }}/violetos
-        run: bash scripts/build-stage3-live-ipc-aarch64.sh
+        run: cargo xtask build stage3-live-ipc
 
       - name: Package live-IPC apps into the VioletOS image
         env:
           VIOLETOS_DIR: ${{ runner.temp }}/violetos
-        run: bash scripts/package-stage3-live-ipc-aarch64.sh
+        run: cargo xtask package stage3-live-ipc
 
       - name: Run live-IPC two-process journey (headless emulator)
         run: |

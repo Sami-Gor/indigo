@@ -39,9 +39,9 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools/e2e"))
-sys.path.insert(0, str(ROOT / "tools"))
 import guest  # noqa: E402
-import image_provenance as provenance  # noqa: E402
+
+STAMP_NAME = "indigo-image-provenance.json"
 
 PHASES = [
     ("L1", "core starts + publishes initial ViewModel"),
@@ -95,6 +95,55 @@ def log(msg):
 
 def fail(msg):
     print(f"live-ipc-e2e: FAIL — {msg}", file=sys.stderr, flush=True)
+
+
+def xtask_binary():
+    """Build and return the workspace xtask executable for provenance checks/builds."""
+    cargo = os.environ.get("CARGO", "cargo")
+    subprocess.run(
+        [cargo, "build", "--quiet", "--locked", "-p", "xtask", "--bin", "xtask"],
+        cwd=str(ROOT), check=True,
+    )
+    meta = subprocess.run(
+        [cargo, "metadata", "--format-version", "1", "--no-deps"],
+        cwd=str(ROOT), capture_output=True, text=True, check=True,
+    )
+    target = Path(json.loads(meta.stdout)["target_directory"])
+    exe = target / "debug" / ("xtask.exe" if os.name == "nt" else "xtask")
+    if not exe.is_file():
+        raise RuntimeError(f"xtask binary not found at {exe}")
+    return str(exe)
+
+
+def provenance_check(image, kind, violet):
+    """Verify the image provenance stamp with `cargo xtask provenance verify`.
+
+    Returns (ok, static_reason, existing_stamp). Never prints secret data.
+    """
+    xtask = xtask_binary()
+    proc = subprocess.run(
+        [xtask, "provenance", "verify", "--kind", kind, "--repo", str(ROOT),
+         "--violet", str(violet), "--image", str(image)],
+        cwd=str(ROOT), capture_output=True, text=True,
+    )
+    stamp = None
+    stamp_path = image / STAMP_NAME
+    if stamp_path.is_file():
+        try:
+            data = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                stamp = data
+        except (OSError, ValueError):
+            pass
+    if proc.returncode == 0:
+        return True, "", stamp
+    reason = proc.stderr.strip() or "provenance check failed"
+    prefix = "image-provenance: "
+    if reason.startswith(prefix):
+        reason = reason[len(prefix):]
+    if reason.startswith("stale image: "):
+        reason = reason[len("stale image: "):]
+    return False, reason, stamp
 
 
 def resolve_image(arg):
@@ -171,9 +220,7 @@ def ensure_live_image(image, violet, no_build):
     cpio_path = image / "initfs.cpio"
     cpio = cpio_path.read_bytes() if cpio_path.is_file() else b""
     problem = validate_live_image(cpio) if cpio else "missing initfs.cpio"
-    prov_ok, prov_reason, stamp = provenance.check_stamp(
-        ROOT, "stage3-live-ipc", image, violet
-    )
+    prov_ok, prov_reason, stamp = provenance_check(image, "stage3-live-ipc", violet)
     if problem is None and prov_ok:
         return cpio, stamp
     reasons = []
@@ -185,30 +232,20 @@ def ensure_live_image(image, violet, no_build):
     if no_build:
         raise SystemExit(
             f"{image} is not a fresh live-IPC image ({reason}); run "
-            "scripts/build-stage3-live-ipc-aarch64.sh and "
-            "scripts/package-stage3-live-ipc-aarch64.sh"
+            "cargo xtask build stage3-live-ipc and cargo xtask package stage3-live-ipc"
         )
     log(f"image is stale or not the live-IPC image ({reason}); building and packaging")
     env = os.environ.copy()
     env["VIOLETOS_DIR"] = str(violet)
     env["INDIGO_IMAGE_DIR"] = str(image)
-    subprocess.run(
-        ["bash", str(ROOT / "scripts/build-stage3-live-ipc-aarch64.sh")],
-        env=env,
-        check=True,
-    )
-    subprocess.run(
-        ["bash", str(ROOT / "scripts/package-stage3-live-ipc-aarch64.sh")],
-        env=env,
-        check=True,
-    )
+    xtask = xtask_binary()
+    subprocess.run([xtask, "build", "stage3-live-ipc"], cwd=str(ROOT), env=env, check=True)
+    subprocess.run([xtask, "package", "stage3-live-ipc"], cwd=str(ROOT), env=env, check=True)
     cpio = cpio_path.read_bytes()
     problem = validate_live_image(cpio)
     if problem is not None:
         raise SystemExit(f"packaged image is not a live-IPC image: {problem}")
-    prov_ok, prov_reason, stamp = provenance.check_stamp(
-        ROOT, "stage3-live-ipc", image, violet
-    )
+    prov_ok, prov_reason, stamp = provenance_check(image, "stage3-live-ipc", violet)
     if not prov_ok:
         raise SystemExit(f"packaged image provenance check failed: {prov_reason}")
     return cpio, stamp

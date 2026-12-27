@@ -57,8 +57,8 @@ in `indigo-core` and `indigo-net`). Mutual grants live in
 `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect indigo-net`,
 `ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
 (`caps:` empty, `ipc: connect indigo-core`). The live-IPC QEMU image
-(`scripts/build-stage3-live-ipc-aarch64.sh` +
-`scripts/package-stage3-live-ipc-aarch64.sh`) packages these staged manifests
+(`cargo xtask build stage3-live-ipc` + `cargo xtask package stage3-live-ipc`)
+packages these staged manifests
 with `indigo-core-live` as `/apps/indigo-core` and `indigo-ui-live` as
 `/apps/indigo-ui` (plus the unchanged Stage 1 `indigo-net` manifest peer);
 existing Stage 1 / CP / Stage 3 E2E and 3C fixture manifests stay unchanged.
@@ -296,16 +296,16 @@ VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp4
 # Stage 3 E2E journey (needs the throwaway test homeserver running):
 # P1 first boot -> P2 session -> P3 TLS 1.3 message round-trip -> P4 lock/unlock
 # -> P5 reboot/resume -> P6 stanza persistence -> P7 clean shutdown
-VIOLETOS_DIR=/path/to/violetos bash scripts/build-stage3-e2e-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos bash scripts/package-stage3-e2e-aarch64.sh
+VIOLETOS_DIR=/path/to/violetos cargo xtask build stage3-e2e
+VIOLETOS_DIR=/path/to/violetos cargo xtask package stage3-e2e
 python3 tools/run_stage3_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
   --json output/stage3-e2e.json
 
 # Live-IPC two-process journey (emulator only; no homeserver needed):
 # L1 core starts + publishes ViewModel -> L2 separate indigo-ui PID renders it
 # -> L3 typed SendMessage + ACK -> L4 oversized frame rejected fail-closed
-VIOLETOS_DIR=/path/to/violetos bash scripts/build-stage3-live-ipc-aarch64.sh
-VIOLETOS_DIR=/path/to/violetos bash scripts/package-stage3-live-ipc-aarch64.sh
+VIOLETOS_DIR=/path/to/violetos cargo xtask build stage3-live-ipc
+VIOLETOS_DIR=/path/to/violetos cargo xtask package stage3-live-ipc
 python3 tools/run_live_ipc_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
   --json output/live-ipc-e2e.json
 python3 tools/run_stage3_hil.py   # handset bench stub; SKIPs with no device
