@@ -1081,6 +1081,204 @@ mod tests {
         assert!(client.timeout_request(&mut state, 1).is_err());
     }
 
+    #[test]
+    fn out_of_order_and_duplicate_correlation_ids_do_not_corrupt_ui_state() {
+        // A completed send stays confirmed when a duplicate/reordered result
+        // arrives for the same correlation id.
+        let mut send = protocol::SendSeq::new();
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            1,
+            UI_KIND_COMMAND_ACK,
+            &[],
+        ));
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            2,
+            UI_KIND_COMMAND_RESULT,
+            &UI_RESULT_OK.to_be_bytes(),
+        ));
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            3,
+            UI_KIND_COMMAND_RESULT,
+            &UI_RESULT_OK.to_be_bytes(),
+        ));
+        let mut state = UiState::new(ViewModel::new(Status::Connecting));
+        state.vm.draft = "hello".to_string();
+        state.vm.cursor = 5;
+        let text = state.send().unwrap();
+        let mut client = UiClient::new(input.as_slice(), Vec::<u8>::new());
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandAcknowledged { request_id: 1 })
+        );
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandSucceeded { request_id: 1 })
+        );
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(state.vm.transcript.len(), 1);
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+        assert!(state.vm.draft.is_empty());
+
+        assert_eq!(
+            client.read_event(&mut state),
+            Err(UiIpcError::RequestIdMismatch)
+        );
+        assert!(client.is_closed());
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(state.vm.transcript.len(), 1);
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+        assert!(state.vm.draft.is_empty());
+
+        // A result for a different correlation id while request 1 is in
+        // flight is rejected without confirming or rolling back the draft.
+        let mut send = protocol::SendSeq::new();
+        let forged = encode_server_frame(
+            &mut send,
+            2,
+            1,
+            UI_KIND_COMMAND_RESULT,
+            &UI_RESULT_OK.to_be_bytes(),
+        );
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "pending".to_string();
+        state.vm.cursor = 7;
+        let text = state.send().unwrap();
+        assert_eq!(text, "pending");
+        let mut client = UiClient::new(forged.as_slice(), Vec::<u8>::new());
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(
+            client.read_event(&mut state),
+            Err(UiIpcError::RequestIdMismatch)
+        );
+        assert!(client.is_closed());
+        assert_eq!(client.in_flight(), 1);
+        assert_eq!(state.sent_count, 1);
+        assert!(state.vm.draft.is_empty());
+        assert_eq!(state.vm.transcript.len(), 1);
+        assert_eq!(state.vm.transcript[0].text, "pending");
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+    }
+
+    #[test]
+    fn malformed_command_result_payload_fails_closed_without_state_change() {
+        for payload_len in [0usize, 1, 3, 4] {
+            let mut send = protocol::SendSeq::new();
+            let frame = encode_server_frame(
+                &mut send,
+                1,
+                1,
+                UI_KIND_COMMAND_RESULT,
+                &vec![0u8; payload_len],
+            );
+            let mut state = UiState::new(ViewModel::new(Status::Online));
+            state.vm.draft = "draft".to_string();
+            state.vm.cursor = 5;
+            let text = state.send().unwrap();
+            assert_eq!(text, "draft");
+            let mut writer = Vec::new();
+            let mut client = UiClient::new(frame.as_slice(), &mut writer);
+            assert_eq!(client.emit_send(text).unwrap(), 1);
+            assert_eq!(client.flush_all().unwrap(), 1);
+            assert_eq!(
+                client.read_event(&mut state),
+                Err(UiIpcError::Codec(UiCodecError::Malformed(
+                    "command result payload"
+                )))
+            );
+            assert!(client.is_closed());
+            assert_eq!(client.in_flight(), 1);
+            assert_eq!(state.sent_count, 1);
+            assert!(state.vm.draft.is_empty());
+            assert_eq!(state.vm.transcript.len(), 1);
+            assert_eq!(state.vm.transcript[0].text, "draft");
+            assert_eq!(state.vm.status, Status::Online);
+            assert_eq!(state.vm.banner, None);
+        }
+    }
+
+    #[test]
+    fn rapid_command_burst_over_cap_is_bounded_and_deterministic() {
+        let mut writer = Vec::new();
+        let mut client = UiClient::with_queue_limit(std::io::empty(), &mut writer, 4);
+        for i in 0..4u32 {
+            assert_eq!(client.emit_send(format!("burst-{i}")).unwrap(), i + 1);
+        }
+        for _ in 0..64 {
+            assert_eq!(
+                client.emit_send("overflow".to_string()),
+                Err(UiIpcError::Backpressure)
+            );
+        }
+        assert_eq!(client.queued_commands(), 4);
+        assert_eq!(client.in_flight(), 0);
+        assert_eq!(client.flush_all().unwrap(), 4);
+        assert_eq!(client.queued_commands(), 0);
+        assert_eq!(client.in_flight(), 4);
+        // Rejected burst attempts did not consume request ids.
+        assert_eq!(client.emit_send("after".to_string()).unwrap(), 5);
+        assert!(client.flush_one().unwrap());
+        assert_eq!(client.in_flight(), 5);
+        drop(client);
+
+        let mut reader: &[u8] = &writer;
+        let mut reasm = protocol::Reassembler::new();
+        for expected in 1..=5u32 {
+            let message = protocol::read_message(&mut reader, &mut reasm).unwrap();
+            assert_eq!(message.msg_type, protocol::MSG_SYNC_BATCH);
+            assert_eq!(message.request_id, expected);
+            let (envelope_seq, kind, payload) = parse_ui_envelope(&message.body).unwrap();
+            assert_eq!(envelope_seq, u64::from(expected));
+            assert_eq!(kind, UI_KIND_COMMAND);
+            let command = UiCommand::from_json_bytes(payload).unwrap();
+            let expected_text = if expected == 5 {
+                "after".to_string()
+            } else {
+                format!("burst-{}", expected - 1)
+            };
+            assert_eq!(
+                command,
+                UiCommand::SendMessage {
+                    text: expected_text
+                }
+            );
+        }
+        assert!(protocol::read_message(&mut reader, &mut reasm).is_err());
+    }
+
+    #[test]
+    fn peer_disconnect_mid_message_fails_closed_without_state_change() {
+        let mut update = ViewModel::new(Status::Online);
+        update.push_line("should-not-apply", LineKind::Incoming);
+        let payload = update.to_bounded_json_bytes().unwrap();
+        let mut send = protocol::SendSeq::new();
+        let full = encode_server_frame(&mut send, 0, 1, UI_KIND_VIEW_MODEL, &payload);
+        let truncated = &full[..4 + protocol::HEADER_LEN + 3];
+        let mut state = state_with_draft();
+        let draft_before = state.vm.draft.clone();
+        assert_eq!(state.vm.status, Status::Connecting);
+        assert!(state.vm.transcript.is_empty());
+        let mut client = UiClient::new(truncated, Vec::<u8>::new());
+        assert_eq!(client.read_event(&mut state), Err(UiIpcError::Protocol));
+        assert!(client.is_closed());
+        assert_eq!(state.vm.status, Status::Connecting);
+        assert!(state.vm.transcript.is_empty());
+        assert_eq!(state.vm.draft, draft_before);
+        assert_eq!(state.vm.cursor, 5);
+    }
+
     #[cfg(feature = "live-ui-proof")]
     #[test]
     fn oversized_probe_frame_is_valid_protocol_and_oversized_ui_payload() {

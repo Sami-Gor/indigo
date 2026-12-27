@@ -2657,6 +2657,146 @@ mod tests {
     }
 
     #[test]
+    fn stale_atomic_write_tmp_files_are_ignored_and_recovered() {
+        // A leftover .tmp from an interrupted write is not the committed epoch
+        // and is removed by the next atomic write on a fresh install.
+        let root = temp_root("epoch-stale-tmp");
+        let epoch_tmp = root.join(format!("{SESSION_EPOCH_FILE_NAME}.tmp"));
+        fs::write(&epoch_tmp, b"999\n").unwrap();
+        assert_eq!(load_session_epoch(&root).unwrap(), 0);
+        assert_eq!(fs::read(session_epoch_path(&root)).unwrap(), b"0");
+        assert!(!epoch_tmp.exists());
+
+        // Leftover temp files for the session record, epoch and manifest are
+        // ignored on load and cleaned up by the atomic rewrite.
+        let pass = test_passphrase();
+        let tok = token();
+        let session = Session::new(
+            CP2_USER_ID,
+            CP2_DEVICE_ID,
+            "indigo-hs.invalid",
+            &tok,
+            "1".repeat(64),
+        )
+        .unwrap();
+        create_session(&root, &pass, &session).unwrap();
+        let tmp_paths = [
+            root.join(format!("{SESSION_FILE_NAME}.tmp")),
+            root.join(format!("{SESSION_EPOCH_FILE_NAME}.tmp")),
+            root.join(format!("{SESSION_EPOCH_MANIFEST_FILE_NAME}.tmp")),
+        ];
+        for p in &tmp_paths {
+            fs::write(p, b"interrupted-write-junk").unwrap();
+        }
+        let loaded = load_session(&root, &pass).unwrap();
+        assert_eq!(loaded.device_id, CP2_DEVICE_ID);
+        assert_eq!(fs::read(session_epoch_path(&root)).unwrap(), b"1");
+        assert_eq!(read_epoch_manifest_plain(&root).unwrap(), Some(1));
+        for p in &tmp_paths {
+            assert!(!p.exists(), "stale tmp must be removed: {}", p.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn truncated_or_oversized_epoch_and_manifest_files_fail_closed() {
+        let pass = test_passphrase();
+        let tok = token();
+        let session = Session::new(
+            CP2_USER_ID,
+            CP2_DEVICE_ID,
+            "indigo-hs.invalid",
+            &tok,
+            "2".repeat(64),
+        )
+        .unwrap();
+        let root = temp_root("epoch-corrupt-bounds");
+        create_session(&root, &pass, &session).unwrap();
+        assert!(load_session(&root, &pass).is_ok());
+        let manifest_path = epoch_manifest_path(&root);
+        let good_manifest = fs::read(&manifest_path).unwrap();
+        let epoch_file = session_epoch_path(&root);
+        let good_epoch = fs::read(&epoch_file).unwrap();
+
+        // Truncated manifest fails closed for session load and epoch load.
+        fs::write(&manifest_path, &good_manifest[..good_manifest.len() - 1]).unwrap();
+        for err in [
+            load_session(&root, &pass).unwrap_err(),
+            load_session_epoch(&root).unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "E_STORE_CORRUPT");
+            assert_eq!(err.reason(), "session_epoch_manifest_invalid");
+        }
+
+        // Oversized manifest is bounded before parsing.
+        fs::write(&manifest_path, vec![0u8; MAX_EPOCH_MANIFEST_BYTES + 1]).unwrap();
+        for err in [
+            load_session(&root, &pass).unwrap_err(),
+            load_session_epoch(&root).unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "E_STORE_CORRUPT");
+            assert_eq!(err.reason(), "file_too_large");
+        }
+        fs::write(&manifest_path, &good_manifest).unwrap();
+
+        // Oversized epoch file with a positive sealed baseline fails as a
+        // rollback rather than resetting the baseline.
+        fs::write(&epoch_file, vec![b'1'; MAX_SESSION_EPOCH_BYTES + 1]).unwrap();
+        for err in [
+            load_session(&root, &pass).unwrap_err(),
+            load_session_epoch(&root).unwrap_err(),
+        ] {
+            assert_eq!(err.code(), "E_STORE_CORRUPT");
+            assert_eq!(err.reason(), "session_rollback");
+        }
+
+        // Without an established baseline, the structural oversize error is
+        // preserved (still fail closed, no panic).
+        let bare = temp_root("epoch-oversize-bare");
+        fs::write(
+            session_epoch_path(&bare),
+            vec![b'9'; MAX_SESSION_EPOCH_BYTES + 1],
+        )
+        .unwrap();
+        let err = load_session_epoch(&bare).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "file_too_large");
+
+        // Restoring the valid epoch file accepts the next legitimate record.
+        fs::write(&epoch_file, &good_epoch).unwrap();
+        assert!(load_session(&root, &pass).is_ok());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn u64_max_session_epoch_boundary_fails_closed_without_wrap() {
+        let root = temp_root("epoch-max");
+        assert_eq!(load_session_epoch(&root).unwrap(), 0);
+        accept_session_epoch(&root, u64::MAX).unwrap();
+        assert_eq!(
+            fs::read(session_epoch_path(&root)).unwrap(),
+            u64::MAX.to_string().as_bytes()
+        );
+        assert_eq!(load_session_epoch(&root).unwrap(), u64::MAX);
+        assert_eq!(
+            accept_session_epoch(&root, u64::MAX).unwrap_err().reason(),
+            "session_rollback"
+        );
+        let err = next_session_epoch(&root).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "session_epoch_overflow");
+
+        let near = temp_root("epoch-near-max");
+        assert_eq!(load_session_epoch(&near).unwrap(), 0);
+        accept_session_epoch(&near, u64::MAX - 1).unwrap();
+        assert_eq!(next_session_epoch(&near).unwrap(), u64::MAX);
+        assert_eq!(load_session_epoch(&near).unwrap(), u64::MAX - 1);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&near);
+    }
+
+    #[test]
     fn symlinked_epoch_and_session_files_are_rejected() {
         use std::os::unix::fs::symlink;
         let pass = test_passphrase();

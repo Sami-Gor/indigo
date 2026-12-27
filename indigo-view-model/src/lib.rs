@@ -502,4 +502,87 @@ mod tests {
         assert!(too_big_draft.to_bounded_json_bytes().is_err());
         assert!(ViewModel::from_bounded_json_bytes(b"{not json}").is_err());
     }
+
+    #[test]
+    fn ui_envelope_truncation_and_payload_boundaries_are_typed_errors() {
+        for len in 0..UI_ENVELOPE_LEN {
+            let body = vec![0u8; len];
+            assert_eq!(
+                parse_ui_envelope(&body),
+                Err(UiCodecError::Malformed("short ui envelope"))
+            );
+        }
+        let mut envelope = Vec::new();
+        encode_ui_envelope_into(UI_KIND_VIEW_MODEL, u64::MAX, b"", &mut envelope);
+        let (seq, kind, payload) = parse_ui_envelope(&envelope).unwrap();
+        assert_eq!(
+            (seq, kind, payload),
+            (u64::MAX, UI_KIND_VIEW_MODEL, b"".as_slice())
+        );
+        assert!(validate_ui_payload(UI_KIND_VIEW_MODEL, MAX_VIEW_MODEL_BYTES).is_ok());
+        assert!(matches!(
+            validate_ui_payload(UI_KIND_VIEW_MODEL, MAX_VIEW_MODEL_BYTES + 1),
+            Err(UiCodecError::Oversized { len, max })
+                if len == MAX_VIEW_MODEL_BYTES + 1 && max == MAX_VIEW_MODEL_BYTES
+        ));
+        assert!(validate_ui_payload(UI_KIND_COMMAND, MAX_UI_COMMAND_BYTES).is_ok());
+        assert!(matches!(
+            validate_ui_payload(UI_KIND_COMMAND, MAX_UI_COMMAND_BYTES + 1),
+            Err(UiCodecError::Oversized { len, max })
+                if len == MAX_UI_COMMAND_BYTES + 1 && max == MAX_UI_COMMAND_BYTES
+        ));
+        for len in [0usize, 1, 3, usize::MAX] {
+            assert_eq!(
+                validate_ui_payload(UI_KIND_COMMAND_RESULT, len),
+                Err(UiCodecError::Malformed("command result payload"))
+            );
+        }
+        for len in [1usize, 2, 16] {
+            assert_eq!(
+                validate_ui_payload(UI_KIND_COMMAND_ACK, len),
+                Err(UiCodecError::Malformed("command ack payload"))
+            );
+        }
+        for kind in [0u16, 5, u16::MAX] {
+            assert_eq!(
+                validate_ui_payload(kind, 0),
+                Err(UiCodecError::Invalid("unknown ui message kind"))
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_decoders_reject_oversize_bytes_before_json_parsing() {
+        let oversized_vm = vec![b'{'; MAX_VIEW_MODEL_BYTES + 1];
+        assert!(matches!(
+            ViewModel::from_bounded_json_bytes(&oversized_vm),
+            Err(UiCodecError::Oversized { len, max })
+                if len == MAX_VIEW_MODEL_BYTES + 1 && max == MAX_VIEW_MODEL_BYTES
+        ));
+        let exact_vm_garbage = vec![b'{'; MAX_VIEW_MODEL_BYTES];
+        assert_eq!(
+            ViewModel::from_bounded_json_bytes(&exact_vm_garbage),
+            Err(UiCodecError::Malformed("view model json"))
+        );
+
+        let oversized_cmd = vec![b' '; MAX_UI_COMMAND_BYTES + 1];
+        assert!(matches!(
+            UiCommand::from_json_bytes(&oversized_cmd),
+            Err(UiCodecError::Oversized { len, max })
+                if len == MAX_UI_COMMAND_BYTES + 1 && max == MAX_UI_COMMAND_BYTES
+        ));
+        let exact_cmd_garbage = vec![b'{'; MAX_UI_COMMAND_BYTES];
+        assert_eq!(
+            UiCommand::from_json_bytes(&exact_cmd_garbage),
+            Err(UiCodecError::Malformed("command json"))
+        );
+
+        let mut vm = ViewModel::new(Status::Online);
+        vm.push_line("x".repeat(MAX_VIEW_MODEL_LINE_BYTES + 1), LineKind::System);
+        let oversized_line_json = vm.to_json_bytes().unwrap();
+        assert_eq!(
+            ViewModel::from_bounded_json_bytes(&oversized_line_json),
+            Err(UiCodecError::Invalid("view model line length"))
+        );
+    }
 }

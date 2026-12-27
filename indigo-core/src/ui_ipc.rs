@@ -1012,6 +1012,183 @@ mod tests {
     }
 
     #[test]
+    fn zero_or_decreasing_envelope_sequences_are_rejected() {
+        let command = command_payload(&UiCommand::SendMessage {
+            text: "sequence-edge".to_string(),
+        });
+
+        // Envelope sequence 0 is never a valid command sequence.
+        let frame = encode_command_frame(&mut SendSeq::new(), 1, 0, UI_KIND_COMMAND, &command);
+        let mut server = UiServer::new(frame.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.poll_command(), Err(UiIpcError::Replay));
+        assert!(server.is_closed());
+        assert_eq!(server.handler().pending(), 0);
+
+        // A lower envelope sequence arriving after an accepted command is a
+        // replay/out-of-order violation; the already queued command is kept
+        // but no second command is queued.
+        let mut input = Vec::new();
+        let mut send = SendSeq::new();
+        input.extend_from_slice(&encode_command_frame(
+            &mut send,
+            1,
+            5,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        input.extend_from_slice(&encode_command_frame(
+            &mut send,
+            2,
+            4,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        let mut output = Vec::new();
+        {
+            let mut server = UiServer::new(input.as_slice(), &mut output);
+            assert_eq!(
+                server.poll_command().unwrap(),
+                UiServerEvent::CommandAccepted { request_id: 1 }
+            );
+            assert_eq!(server.poll_command(), Err(UiIpcError::Replay));
+            assert!(server.is_closed());
+            assert_eq!(server.handler().pending(), 1);
+        }
+        let mut reader: &[u8] = &output;
+        let mut reasm = Reassembler::new();
+        let ack = protocol::read_message(&mut reader, &mut reasm).unwrap();
+        assert_eq!(ack.msg_type, MSG_SYNC_BATCH);
+        assert_eq!(ack.request_id, 1);
+        assert!(protocol::read_message(&mut reader, &mut reasm).is_err());
+    }
+
+    #[test]
+    fn rapid_command_burst_over_cap_is_bounded_and_deterministic() {
+        let command = command_payload(&UiCommand::SendMessage {
+            text: "burst".to_string(),
+        });
+        let mut input = Vec::new();
+        let mut send = SendSeq::new();
+        for i in 1..=32u32 {
+            input.extend_from_slice(&encode_command_frame(
+                &mut send,
+                i,
+                u64::from(i),
+                UI_KIND_COMMAND,
+                &command,
+            ));
+        }
+        let mut output = Vec::new();
+        {
+            let mut server = UiServer::with_capabilities(input.as_slice(), &mut output, 1, 4);
+            for i in 1..=32u32 {
+                let event = server.poll_command().unwrap();
+                if i <= 4 {
+                    assert_eq!(event, UiServerEvent::CommandAccepted { request_id: i });
+                } else {
+                    assert_eq!(
+                        event,
+                        UiServerEvent::CommandRejected {
+                            request_id: i,
+                            code: E_QUEUE_FULL
+                        }
+                    );
+                }
+                assert!(!server.is_closed());
+            }
+            assert_eq!(server.handler().pending(), 4);
+            for _ in 0..4 {
+                assert!(server.handler_mut().next_command().is_some());
+            }
+            assert_eq!(server.handler().pending(), 0);
+        }
+        let mut reader: &[u8] = &output;
+        let mut reasm = Reassembler::new();
+        for i in 1..=32u32 {
+            let message = protocol::read_message(&mut reader, &mut reasm).unwrap();
+            assert_eq!(message.request_id, i);
+            if i <= 4 {
+                assert_eq!(message.msg_type, MSG_SYNC_BATCH);
+                let (_, kind, payload) = parse_ui_envelope(&message.body).unwrap();
+                assert_eq!(kind, UI_KIND_COMMAND_ACK);
+                assert!(payload.is_empty());
+            } else {
+                assert_eq!(message.msg_type, MSG_ERROR);
+                assert_eq!(message.body.as_slice(), &E_QUEUE_FULL.to_be_bytes());
+            }
+        }
+        assert!(protocol::read_message(&mut reader, &mut reasm).is_err());
+    }
+
+    #[test]
+    fn view_model_publisher_burst_over_cap_is_bounded_and_flushes_cleanly() {
+        let mut output = Vec::new();
+        {
+            let mut server =
+                UiServer::with_capabilities(Cursor::new(Vec::<u8>::new()), &mut output, 3, 1);
+            for i in 0..64 {
+                let mut vm = ViewModel::new(indigo_view_model::Status::Online);
+                vm.push_line(format!("line {i}"), indigo_view_model::LineKind::System);
+                if i < 3 {
+                    assert_eq!(server.publish(vm), Ok(()));
+                } else {
+                    assert_eq!(server.publish(vm), Err(UiIpcError::Backpressure));
+                }
+                assert_eq!(server.publisher().pending(), (i + 1).min(3));
+            }
+            assert_eq!(server.flush_all_updates().unwrap(), 3);
+            assert_eq!(server.publisher().pending(), 0);
+            assert!(!server.flush_update().unwrap());
+        }
+        let mut reader: &[u8] = &output;
+        let mut reasm = Reassembler::new();
+        for expected_seq in 1..=3u64 {
+            let message = protocol::read_message(&mut reader, &mut reasm).unwrap();
+            assert_eq!(message.msg_type, MSG_SYNC_BATCH);
+            let (seq, kind, payload) = parse_ui_envelope(&message.body).unwrap();
+            assert_eq!((seq, kind), (expected_seq, UI_KIND_VIEW_MODEL));
+            let vm = ViewModel::from_bounded_json_bytes(payload).unwrap();
+            assert_eq!(vm.transcript.len(), 1);
+        }
+        assert!(protocol::read_message(&mut reader, &mut reasm).is_err());
+    }
+
+    #[test]
+    fn peer_disconnect_mid_message_fails_closed_without_queued_command() {
+        // Truncated payload of a single frame.
+        let mut short = 40u32.to_be_bytes().to_vec();
+        short.extend_from_slice(&[0u8; protocol::HEADER_LEN]);
+        let mut output = Vec::new();
+        {
+            let mut server = UiServer::new(short.as_slice(), &mut output);
+            assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+            assert!(server.is_closed());
+            assert_eq!(server.handler().pending(), 0);
+        }
+        assert!(output.is_empty());
+
+        // Disconnect between chunks of a multi-frame protocol v3 message.
+        let mut send = SendSeq::new();
+        let frames = protocol::encode_message(
+            MSG_SYNC_BATCH,
+            1,
+            &mut send,
+            &vec![0u8; protocol::MAX_CHUNK_DATA + 100],
+        )
+        .unwrap();
+        assert!(frames.len() >= 2);
+        let first_only = frames[0].as_slice().to_vec();
+        let mut output = Vec::new();
+        {
+            let mut server = UiServer::new(first_only.as_slice(), &mut output);
+            assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+            assert!(server.is_closed());
+            assert_eq!(server.handler().pending(), 0);
+        }
+        assert!(output.is_empty());
+    }
+
+    #[test]
     fn errors_never_echo_command_text() {
         let canary = "INDIGO-UI-IPC-CANARY-4f1c9a";
         let command = UiCommand::SendMessage {
