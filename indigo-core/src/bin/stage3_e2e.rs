@@ -32,7 +32,7 @@ use indigo_core::auth::{AccessToken, AuthorizedRequest, RequestAuth};
 use indigo_core::guard::{self, GuardHandle, RealEnv};
 use indigo_core::ipc_http;
 use indigo_core::login::{self, LOGIN_PATH};
-use indigo_core::machine::CoreMachine;
+use indigo_core::machine::{CoreMachine, MachineError};
 use indigo_core::outbox::{OutboundQueue, QueueCaps, SendOutcome};
 use indigo_core::protocol;
 use indigo_core::secret::SecretString;
@@ -82,7 +82,10 @@ fn transcript_digest(lines: &[Line]) -> String {
 }
 
 fn sync_path_initial_filtered() -> String {
-    format!("{SYNC_PATH}?timeout=0&filter={}", url_encode(E2E_SYNC_FILTER))
+    format!(
+        "{SYNC_PATH}?timeout=0&filter={}",
+        url_encode(E2E_SYNC_FILTER)
+    )
 }
 
 fn sync_path_since_filtered(since: &str) -> String {
@@ -137,7 +140,13 @@ impl E2eNet {
     }
 
     fn stop(&mut self) {
-        let _ = protocol::write_message(&mut self.writer, &mut self.seq, protocol::MSG_SYNC_STOP, 0, &[]);
+        let _ = protocol::write_message(
+            &mut self.writer,
+            &mut self.seq,
+            protocol::MSG_SYNC_STOP,
+            0,
+            &[],
+        );
     }
 }
 
@@ -149,6 +158,26 @@ struct SendReport {
     sync_status: u16,
     timeline_events: usize,
     encrypted_events: usize,
+}
+
+/// Map crypto/trust errors before enqueueing into static send failure codes.
+fn send_machine_error(err: MachineError) -> &'static str {
+    match err {
+        MachineError::RoomKeySharing(
+            "unverified_recipients"
+            | "no_trusted_recipients"
+            | "verified_user_unsigned_device"
+            | "verified_user_identity_changed"
+            | "cross_signing_not_setup"
+            | "sending_from_unverified_device",
+        ) => "E_SEND_UNVERIFIED",
+        MachineError::RoomKeySharing(_) => "E_SEND_OUTBOUND_SESSION",
+        MachineError::Crypto(_) => "E_SEND_ENCRYPT",
+        MachineError::Store(_) => "E_SEND_STORE",
+        MachineError::Serialization(_) => "E_SEND_SERIALIZE",
+        MachineError::Shape(_) | MachineError::Auth(_) => "E_SEND_REQUEST",
+        _ => "E_SEND_CRYPTO",
+    }
 }
 
 struct CoreState {
@@ -168,8 +197,13 @@ impl CoreState {
         self.start.elapsed().as_millis() as u64 + 1
     }
 
+    fn fail_outbox(&mut self, queue_id: u64, code: &'static str) -> &'static str {
+        let _ = self.outbox.mark_failed(queue_id, code);
+        code
+    }
+
     async fn send_message(&mut self, text: &str) -> Result<SendReport, &'static str> {
-        let room = RoomId::parse(&self.cfg.room_id).map_err(|_| "room_id")?;
+        let room = RoomId::parse(&self.cfg.room_id).map_err(|_| "E_SEND_ROOM")?;
         // Ensure the outbound Megolm session exists / is usable before
         // encrypting: matrix-sdk-crypto's encrypt asserts the session has not
         // expired (the guest wall clock may not be SNTP-synced yet on resume),
@@ -177,48 +211,90 @@ impl CoreState {
         self.machine
             .ensure_outbound_group_session(&room)
             .await
-            .map_err(|_| "outbound_session")?;
-        let (content, hides_plaintext) =
-            self.machine.encrypt_room_content(&room, text).await.map_err(|_| "encrypt")?;
+            .map_err(send_machine_error)?;
+        let (content, hides_plaintext) = self
+            .machine
+            .encrypt_room_content(&room, text)
+            .await
+            .map_err(send_machine_error)?;
         let now = self.now_ms();
         let record = self
             .outbox
             .enqueue_new(&self.cfg.room_id, "m.room.encrypted", content.clone(), now)
-            .map_err(|_| "outbox_enqueue")?;
-        let inflight = self.outbox.mark_in_flight(record.queue_id, now).map_err(|_| "outbox_inflight")?;
-        let body = serde_json::to_vec(&content).map_err(|_| "serialize")?;
+            .map_err(|e| e.code())?;
+        let inflight = match self.outbox.mark_in_flight(record.queue_id, now) {
+            Ok(inflight) => inflight,
+            Err(e) => {
+                let _ = self
+                    .outbox
+                    .mark_failed(record.queue_id, "E_SEND_OUTBOX_STATE");
+                return Err(e.code());
+            }
+        };
+        let body = match serde_json::to_vec(&content) {
+            Ok(body) => body,
+            Err(_) => return Err(self.fail_outbox(record.queue_id, "E_SEND_SERIALIZE")),
+        };
         let path = format!(
             "/_matrix/client/v3/rooms/{}/send/m.room.encrypted/{}",
             self.cfg.room_id, inflight.txn_id
         );
-        let token = AccessToken::parse(self.session.access_token_str()).map_err(|_| "token")?;
-        let request = AuthorizedRequest::build(
+        let token = match AccessToken::parse(self.session.access_token_str()) {
+            Ok(token) => token,
+            Err(_) => return Err(self.fail_outbox(record.queue_id, "E_SEND_TOKEN")),
+        };
+        let request = match AuthorizedRequest::build(
             protocol::METHOD_PUT,
             path,
             RequestAuth::Bearer(&token),
             body,
-        )
-        .map_err(|_| "request")?;
-        let mut reply = self.net.send(protocol::METHOD_PUT, request.path(), Some(&token), request.body())
-            .map_err(|_| "ipc_http")?;
+        ) {
+            Ok(request) => request,
+            Err(_) => return Err(self.fail_outbox(record.queue_id, "E_SEND_REQUEST")),
+        };
+        let mut reply = match self.net.send(
+            protocol::METHOD_PUT,
+            request.path(),
+            Some(&token),
+            request.body(),
+        ) {
+            Ok(reply) => reply,
+            Err(_) => return Err(self.fail_outbox(record.queue_id, "E_SEND_IPC")),
+        };
         let status = reply.status;
         let event_ack = std::str::from_utf8(reply.body())
             .map(|s| s.contains("\"event_id\""))
             .unwrap_or(false);
         let _ = reply.wipe_and_check();
-        let outcome = self
-            .outbox
-            .apply_send_outcome(record.queue_id, now.saturating_add(1), Some(status), None, 0)
-            .map_err(|_| "outbox_outcome")?;
-        let outbox_removed = matches!(outcome, SendOutcome::Sent { .. });
+        let outcome = match self.outbox.apply_send_outcome(
+            record.queue_id,
+            now.saturating_add(1),
+            Some(status),
+            None,
+            0,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return Err(self.fail_outbox(record.queue_id, "E_SEND_OUTBOX_OUTCOME"));
+            }
+        };
+        let outbox_removed = match outcome {
+            SendOutcome::Sent { .. } => true,
+            SendOutcome::RetryScheduled { .. } => return Err("E_SEND_RETRY_SCHEDULED"),
+            SendOutcome::AuthBlocked { .. } => return Err("E_SEND_AUTH_REQUIRED"),
+            SendOutcome::TerminalFailed { reason, .. } => return Err(reason),
+        };
 
         let mut sync_status = 0u16;
         let mut timeline_events = 0usize;
         let mut encrypted_events = 0usize;
-        if status == 200 {
+        if (200..=299).contains(&status) {
             if let Ok(Some(since)) = self.machine.load_custom_string(NEXT_BATCH_KEY).await {
                 let path = sync_path_since_filtered(&since);
-                if let Ok(mut reply) = self.net.send(protocol::METHOD_GET, &path, Some(&token), &[]) {
+                if let Ok(mut reply) = self
+                    .net
+                    .send(protocol::METHOD_GET, &path, Some(&token), &[])
+                {
                     sync_status = reply.status;
                     if reply.status == 200 {
                         let mut buf = reply.body().to_vec();
@@ -308,14 +384,22 @@ impl App {
         let mut net = E2eNet::open()?;
 
         let pass_secret = cfg.password_secret().map_err(|_| (71, "password secret"))?;
-        let login_body = login::build_login_body(&cfg.username, &pass_secret).map_err(|_| (71, "login body"))?;
-        let reply = net.send(protocol::METHOD_POST, LOGIN_PATH, None, login_body.as_slice());
+        let login_body =
+            login::build_login_body(&cfg.username, &pass_secret).map_err(|_| (71, "login body"))?;
+        let reply = net.send(
+            protocol::METHOD_POST,
+            LOGIN_PATH,
+            None,
+            login_body.as_slice(),
+        );
         let mut reply = match reply {
             Ok(r) => r,
             Err(_) => {
                 // TLS rejected (e.g. untrusted CA) or transport error: fail
                 // cleanly, keep the app alive with an Error state, no panic.
-                println!("indigo-e2e: session_create_failed stage=login rejected=true no_panic=true");
+                println!(
+                    "indigo-e2e: session_create_failed stage=login rejected=true no_panic=true"
+                );
                 self.ui.vm.status = Status::Error;
                 self.ui.vm.banner = Some("Connection rejected".to_string());
                 self.cfg = Some(cfg);
@@ -333,7 +417,8 @@ impl App {
             self.session_creating = false;
             return Ok(());
         }
-        let login_ok = login::parse_login_response(&mut reply.body).map_err(|_| (75, "login parse"))?;
+        let login_ok =
+            login::parse_login_response(&mut reply.body).map_err(|_| (75, "login parse"))?;
         let zeroized = reply.body.iter().all(|&b| b == 0);
         println!(
             "indigo-core: cp4_login status=200 user_id_present=true device_id_present=true access_token_len={} response_zeroized={zeroized}",
@@ -345,16 +430,28 @@ impl App {
 
         let root = Path::new(STORE_ROOT);
         let mut env = RealEnv::production();
-        let handle = guard::acquire(&mut env, STORE_ROOT).map_err(|e| guard_fail(e, 76, "guard acquire"))?;
-        println!("indigo-e2e: guard_acquire code=ok fresh=true pid={}", handle.record.pid);
+        let handle =
+            guard::acquire(&mut env, STORE_ROOT).map_err(|e| guard_fail(e, 76, "guard acquire"))?;
+        println!(
+            "indigo-e2e: guard_acquire code=ok fresh=true pid={}",
+            handle.record.pid
+        );
 
         let pass = cfg.unlock_secret().map_err(|_| (70, "unlock secret"))?;
-        println!("indigo-e2e: passphrase_source=test-config passphrase_len={}", pass.len());
-        let persisted = PersistentStore::open(root, &pass).await.map_err(|_| (77, "store open"))?;
+        println!(
+            "indigo-e2e: passphrase_source=test-config passphrase_len={}",
+            pass.len()
+        );
+        let persisted = PersistentStore::open(root, &pass)
+            .await
+            .map_err(|_| (77, "store open"))?;
         println!("indigo-e2e: store_open=ok");
         let user_id: OwnedUserId = UserId::parse(&login_ok.user_id).map_err(|_| (78, "user id"))?;
         let device: OwnedDeviceId = login_ok.device_id.as_str().into();
-        let machine = persisted.machine(&user_id, &device).await.map_err(|_| (78, "machine"))?;
+        let machine = persisted
+            .machine(&user_id, &device)
+            .await
+            .map_err(|_| (78, "machine"))?;
         let presence = machine.identity_presence();
         let identity_hash = machine.identity_hash_hex();
         println!(
@@ -382,8 +479,14 @@ impl App {
 
         // Device-key upload + one-time keys.
         let token = AccessToken::parse(restored.access_token_str()).map_err(|_| (80, "token"))?;
-        let otks = machine.create_one_time_keys().await.map_err(|_| (80, "one time keys"))?;
-        let outgoing = machine.outgoing_requests().await.map_err(|_| (80, "outgoing"))?;
+        let otks = machine
+            .create_one_time_keys()
+            .await
+            .map_err(|_| (80, "one time keys"))?;
+        let outgoing = machine
+            .outgoing_requests()
+            .await
+            .map_err(|_| (80, "outgoing"))?;
         let mut uploads = 0u32;
         let mut uploaded_total = 0usize;
         for (rid, shape) in &outgoing {
@@ -394,7 +497,12 @@ impl App {
                 .authorized(RequestAuth::Bearer(&token))
                 .map_err(|_| (80, "authorize upload"))?;
             let mut reply = net
-                .send(protocol::METHOD_POST, &shape.path, Some(&token), authorized.body())
+                .send(
+                    protocol::METHOD_POST,
+                    &shape.path,
+                    Some(&token),
+                    authorized.body(),
+                )
                 .map_err(|_| (80, "upload ipc"))?;
             if reply.status != 200 {
                 println!("indigo-e2e: keys_upload status={}", reply.status);
@@ -407,7 +515,10 @@ impl App {
                 .and_then(|v| v.as_object())
                 .map(|o| o.len())
                 .unwrap_or(0);
-            machine.mark_upload_sent(rid, key_count).await.map_err(|_| (80, "mark upload"))?;
+            machine
+                .mark_upload_sent(rid, key_count)
+                .await
+                .map_err(|_| (80, "mark upload"))?;
             uploads += 1;
             uploaded_total += key_count;
             let _ = reply.wipe_and_check();
@@ -421,7 +532,10 @@ impl App {
 
         // Outbound Megolm session + initial filtered sync (rooms timeline).
         let room: OwnedRoomId = RoomId::parse(&cfg.room_id).map_err(|_| (81, "room id"))?;
-        machine.ensure_outbound_group_session(&room).await.map_err(|_| (81, "outbound session"))?;
+        machine
+            .ensure_outbound_group_session(&room)
+            .await
+            .map_err(|_| (81, "outbound session"))?;
         let path0 = sync_path_initial_filtered();
         if path0.len() > protocol::MAX_PATH {
             return Err((81, "sync path length"));
@@ -435,7 +549,10 @@ impl App {
         }
         let mut sync_body = reply.body().to_vec();
         let parsed = sync::parse_sync_response(&mut sync_body).map_err(|_| (81, "sync parse"))?;
-        let outcome = machine.process_sync(&parsed).await.map_err(|_| (81, "sync process"))?;
+        let outcome = machine
+            .process_sync(&parsed)
+            .await
+            .map_err(|_| (81, "sync process"))?;
         machine
             .store_custom_string(NEXT_BATCH_KEY, &parsed.next_batch)
             .await
@@ -449,9 +566,13 @@ impl App {
         );
         let _ = reply.wipe_and_check();
 
-        let outbox = OutboundQueue::open(root, &pass, QueueCaps::default()).map_err(|_| (90, "outbox open"))?;
+        let outbox = OutboundQueue::open(root, &pass, QueueCaps::default())
+            .map_err(|_| (90, "outbox open"))?;
         println!("indigo-e2e: outbox_open=ok pending={}", outbox.len());
-        machine.store_custom_u64(BOOT_COUNT_KEY, 1).await.map_err(|_| (90, "boot count"))?;
+        machine
+            .store_custom_u64(BOOT_COUNT_KEY, 1)
+            .await
+            .map_err(|_| (90, "boot count"))?;
 
         // Encrypted-at-rest scan of session/store/outbox before send.
         let keys = machine.identity_public_keys_for_scan();
@@ -516,14 +637,18 @@ impl App {
                 );
             }
         }
-        let handle = guard::acquire(&mut env, STORE_ROOT).map_err(|e| guard_fail(e, 72, "guard reclaim"))?;
+        let handle =
+            guard::acquire(&mut env, STORE_ROOT).map_err(|e| guard_fail(e, 72, "guard reclaim"))?;
         println!(
             "indigo-e2e: guard_acquire code=ok reclaimed={} pid={}",
             had_lock, handle.record.pid
         );
 
         let pass = cfg.unlock_secret().map_err(|_| (70, "unlock secret"))?;
-        println!("indigo-e2e: passphrase_source=test-config passphrase_len={}", pass.len());
+        println!(
+            "indigo-e2e: passphrase_source=test-config passphrase_len={}",
+            pass.len()
+        );
         let older = fs::read(store::session_path(root)).map_err(|_| (74, "session older read"))?;
         let stored_before = store::load_session_epoch(root).map_err(|_| (74, "epoch before"))?;
         let session = store::load_session(root, &pass).map_err(|_| (74, "session restore"))?;
@@ -549,17 +674,24 @@ impl App {
             "indigo-e2e: rollback_rejected rejected={rollback_ok} code=E_STORE_CORRUPT reason=session_rollback"
         );
         fs::write(store::session_path(root), &newer).map_err(|_| (74, "rollback restore"))?;
-        let restored_ok = fs::read(store::session_path(root)).map(|b| b == newer).unwrap_or(false);
+        let restored_ok = fs::read(store::session_path(root))
+            .map(|b| b == newer)
+            .unwrap_or(false);
         println!("indigo-e2e: rollback_restored restored={restored_ok}");
         if !no_regression || !rollback_ok || !restored_ok {
             return Err((74, "rollback guard"));
         }
 
-        let persisted = PersistentStore::open(root, &pass).await.map_err(|_| (77, "store open"))?;
+        let persisted = PersistentStore::open(root, &pass)
+            .await
+            .map_err(|_| (77, "store open"))?;
         println!("indigo-e2e: resume_store_open=ok");
         let user_id: OwnedUserId = UserId::parse(&session.user_id).map_err(|_| (78, "user id"))?;
         let device: OwnedDeviceId = session.device_id.as_str().into();
-        let machine = persisted.machine(&user_id, &device).await.map_err(|_| (78, "machine"))?;
+        let machine = persisted
+            .machine(&user_id, &device)
+            .await
+            .map_err(|_| (78, "machine"))?;
         let identity_match = machine.identity_hash_hex() == session.identity_hash;
         println!("indigo-e2e: resume_identity identity_match={identity_match}");
         if !identity_match {
@@ -571,15 +703,22 @@ impl App {
             .map_err(|_| (79, "transcript load"))?
             .unwrap_or_else(|| "[]".to_string());
         let transcript: Vec<Line> = serde_json::from_str(&transcript_json).unwrap_or_default();
-        let outbox = OutboundQueue::open(root, &pass, QueueCaps::default()).map_err(|_| (90, "outbox open"))?;
+        let outbox = OutboundQueue::open(root, &pass, QueueCaps::default())
+            .map_err(|_| (90, "outbox open"))?;
         let boots = machine
             .load_custom_u64(BOOT_COUNT_KEY)
             .await
             .map_err(|_| (90, "boot count"))?
             .unwrap_or(1)
             .saturating_add(1);
-        machine.store_custom_u64(BOOT_COUNT_KEY, boots).await.map_err(|_| (90, "boot count store"))?;
-        println!("indigo-e2e: outbox_open=ok pending={} boots={boots}", outbox.len());
+        machine
+            .store_custom_u64(BOOT_COUNT_KEY, boots)
+            .await
+            .map_err(|_| (90, "boot count store"))?;
+        println!(
+            "indigo-e2e: outbox_open=ok pending={} boots={boots}",
+            outbox.len()
+        );
 
         let mut vm = ViewModel::new(Status::Online);
         vm.transcript = transcript;
@@ -611,14 +750,20 @@ impl App {
 
     async fn send_message(&mut self, text: String) -> Result<(), (u8, &'static str)> {
         let Some(core) = self.core.as_mut() else {
-            println!("indigo-e2e: send_failed reason=no_session no_panic=true");
+            self.ui.fail_send("E_SEND_NO_SESSION");
+            println!("indigo-e2e: send_failed reason=E_SEND_NO_SESSION no_panic=true");
+            self.log_frame("send_failed");
             return Ok(());
         };
         let result = core.send_message(&text).await;
-        let transcript_json = serde_json::to_string(&self.ui.vm.transcript).unwrap_or_else(|_| "[]".into());
+        let transcript_json =
+            serde_json::to_string(&self.ui.vm.transcript).unwrap_or_else(|_| "[]".into());
         let stored = if result.is_ok() {
             if let Some(core) = self.core.as_mut() {
-                core.machine.store_custom_string(TRANSCRIPT_KEY, &transcript_json).await.is_ok()
+                core.machine
+                    .store_custom_string(TRANSCRIPT_KEY, &transcript_json)
+                    .await
+                    .is_ok()
             } else {
                 false
             }
@@ -627,7 +772,7 @@ impl App {
         };
         match result {
             Ok(report) => {
-                self.ui.vm.status = Status::Online;
+                self.ui.confirm_send();
                 let h = self.log_frame("send");
                 let digest = transcript_digest(&self.ui.vm.transcript);
                 let lines = self.ui.vm.transcript.len();
@@ -645,9 +790,8 @@ impl App {
                 );
             }
             Err(reason) => {
+                self.ui.fail_send(reason);
                 println!("indigo-e2e: send_failed reason={reason} no_panic=true");
-                self.ui.vm.status = Status::Error;
-                self.ui.vm.banner = Some("Send failed".to_string());
                 self.log_frame("send_failed");
             }
         }
@@ -691,7 +835,8 @@ impl App {
         needles.push(keys.0.into_bytes());
         needles.push(keys.1.into_bytes());
         let refs: Vec<&[u8]> = needles.iter().map(|v| v.as_slice()).collect();
-        let (files, bytes, hits) = store::scan_files_for_needles(root, &refs).unwrap_or((0, 0, usize::MAX));
+        let (files, bytes, hits) =
+            store::scan_files_for_needles(root, &refs).unwrap_or((0, 0, usize::MAX));
 
         let mut env = RealEnv::production();
         let guard_ok = guard::release(&mut env, &core.guard).is_ok();
@@ -717,7 +862,10 @@ impl App {
                     match out {
                         UiEvent::Send(text) => {
                             let len = text.chars().count();
-                            println!("indigo-e2e: send_ui count={} text_len={len} t_us={}", self.ui.sent_count, ev.t_us);
+                            println!(
+                                "indigo-e2e: send_ui count={} text_len={len} t_us={}",
+                                self.ui.sent_count, ev.t_us
+                            );
                             self.send_message(text).await?;
                         }
                         UiEvent::Edit => {
@@ -886,7 +1034,10 @@ async fn run_app() -> Result<ExitCode, (u8, &'static str)> {
 }
 
 pub fn main() -> ExitCode {
-    let rt = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
         Ok(rt) => rt,
         Err(_) => {
             println!("indigo-e2e: result=fail exit=90 detail=runtime");

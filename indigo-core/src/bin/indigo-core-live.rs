@@ -17,6 +17,7 @@ use std::io::Write;
 use std::process::ExitCode;
 
 use indigo_core::machine::CoreMachine;
+use indigo_core::protocol;
 use indigo_core::ui_ipc::{UiIpcError, UiServer, UiServerEvent, IPC_LISTEN_PATH};
 use indigo_core::view::view_model;
 use indigo_view_model::{Status, UiCodecError, UiCommand};
@@ -186,6 +187,20 @@ fn main() -> ExitCode {
     println!(
         "indigo-core-live: command_received request_id={request_id} type={command_type} text_len={payload_len} queued=true ack_sent=true handler_pending={}",
         server.handler().pending()
+    );
+
+    // This proof core has no session/network: report an explicit static send
+    // failure result to the UI instead of letting the acceptance ACK look
+    // like send success. The UI must roll back the optimistic outgoing line.
+    if server
+        .write_command_result(request_id, protocol::E_AUTH_REQUIRED)
+        .is_err()
+    {
+        return fail(116, "command_result");
+    }
+    println!(
+        "indigo-core-live: command_result request_id={request_id} code={} fail_closed=true",
+        protocol::E_AUTH_REQUIRED
     );
 
     // The separate UI process now sends a deliberately oversized UI command
