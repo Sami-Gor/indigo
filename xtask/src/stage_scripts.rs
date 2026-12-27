@@ -1,8 +1,9 @@
 //! Embedded Python viewer scripts for the xtask stage runners.
 //!
 //! The viewer source for `cargo xtask probe`, `stage1` and `stage2-cp1`..`cp4`
-//! is a verbatim copy of the script literals in run_probe.py, run_stage1.py,
-//! run_stage2_cp{1..4}.py and tools/e2e/guest.py (`GUEST_VIEWER_PRELUDE`),
+//! is a verbatim copy of the script literals in the retired root Python runners
+//! run_probe.py, run_stage1.py, run_stage2_cp{1..4}.py and
+//! tools/e2e/guest.py (`GUEST_VIEWER_PRELUDE`),
 //! together with VioletOS `targets/qemu/home_grid.py`'s `VIEWER` helper
 //! (pinned violetos-pin.txt). Embedding the scripts means the xtask
 //! subcommands do not read the root Python files at runtime.

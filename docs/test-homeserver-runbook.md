@@ -78,8 +78,7 @@ The relevant code is read-only reference in the pinned VioletOS checkout
 
 `tools/net_relay.py`'s `Relay` reads `VIOLET_NET_HOSTS` as a JSON object at
 construction time (when `tools/run.py` starts `NetRelay(ram)`; `cargo xtask
-stage1` — like the original `run_stage1.py` — uses `run.main`, so setting the
-variable in its environment is enough):
+stage1` uses `run.main`, so setting the variable in its environment is enough):
 
 ```json
 {"indigo-hs.test": "127.0.0.1:8448"}
@@ -293,7 +292,7 @@ VIOLET_EMULATOR_ACCEL=tcg \
 
 Notes:
 
-- The Stage 1 runner (`cargo xtask stage1`, ported from `run_stage1.py`) still
+- The Stage 1 runner (`cargo xtask stage1`) still
   exercises the hardcoded `matrix.org` Stage 1 proof; with the mapping above and
   a local homeserver,
   Stage 1's `indigo-net` TLS check would fail certificate validation (see TLS
@@ -358,9 +357,8 @@ Keep the VPS throwaway and bounded:
 - The venv install path was not run (Docker was used).
 - Stage 2 `indigo-core`/`indigo-net` (with the `test-homeserver` feature) are
   now built and run in the guest by the CP3/CP4 harnesses (`cargo xtask
-  stage2-cp3`, `cargo xtask stage2-cp4`, ported from `run_stage2_cp3.py` and
-  `run_stage2_cp4.py`); the standalone guest probe above was the earlier
-  proof. Stage 1 `indigo-net`'s embedded `webpki-roots` limitation remains
+  stage2-cp3`, `cargo xtask stage2-cp4`); the standalone guest probe above was
+  the earlier proof. Stage 1 `indigo-net`'s embedded `webpki-roots` limitation remains
   true for Stage 1 builds; Stage 2 `test-homeserver` builds trust the local CA
   via `VIOLET_SSL_CERTS` + `/etc/indigo/test-config.json`.
 - CI execution of `.github/workflows/indigo-arm64-ci.yml` is unverified

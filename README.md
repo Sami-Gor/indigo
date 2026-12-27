@@ -264,9 +264,7 @@ cargo audit --file Cargo.lock
 
 # The QEMU guest runners are xtask subcommands (`cargo xtask probe`,
 # `cargo xtask stage1`, `cargo xtask stage2-cp1`..`stage2-cp4`, each taking an
-# optional [image-dir]; `cargo xtask run <kind>` is a legacy alias). The
-# original root Python scripts remain in the tree until the stage workflows
-# are switched to xtask.
+# optional [image-dir]; `cargo xtask run <kind>` is a legacy alias).
 
 # Stage 1: build, package into the QEMU image, run the guest proof
 VIOLETOS_DIR=/path/to/violetos ./scripts/build-stage1-aarch64.sh
