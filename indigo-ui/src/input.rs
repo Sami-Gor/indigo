@@ -152,7 +152,9 @@ impl UiState {
     }
 
     /// Move the draft to the transcript as an outgoing line. Empty drafts do
-    /// not send (no event, no state change).
+    /// not send (no event, no state change). This is an optimistic UI update:
+    /// a successful core result confirms it via [`confirm_send`](Self::confirm_send),
+    /// while a failure rolls it back via [`fail_send`](Self::fail_send).
     pub fn send(&mut self) -> Option<String> {
         if self.vm.draft.is_empty() {
             return None;
@@ -164,6 +166,45 @@ impl UiState {
             .push(Line::new(text.clone(), LineKind::Outgoing));
         self.sent_count += 1;
         Some(text)
+    }
+
+    /// Confirm that the optimistic send succeeded. Success is only reported
+    /// after the core accepts/sends the message.
+    pub fn confirm_send(&mut self) {
+        self.vm.status = Status::Online;
+        self.vm.banner = None;
+    }
+
+    /// Roll back the most recent optimistic send after the core reports a
+    /// failure. Removes the outgoing transcript line, restores the draft when
+    /// empty, decrements `sent_count`, and surfaces the static error code in
+    /// the status/banner instead of reporting success.
+    pub fn fail_send(&mut self, code: &'static str) {
+        let code = if !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            code
+        } else {
+            "E_SEND"
+        };
+        if let Some(pos) = self
+            .vm
+            .transcript
+            .iter()
+            .rposition(|line| line.kind == LineKind::Outgoing)
+        {
+            let text = self.vm.transcript.remove(pos).text;
+            if self.vm.draft.is_empty() {
+                self.vm.draft = text;
+                self.vm.cursor = self.vm.draft.chars().count();
+            }
+            self.sent_count = self.sent_count.saturating_sub(1);
+        }
+        self.vm.status = Status::Error;
+        self.vm.banner = Some(format!("Send failed: {code}"));
     }
 
     /// Screen lock / focus loss: the draft and cursor stay in memory intact.
@@ -295,5 +336,67 @@ mod tests {
             Some(1_001),
             "outside ghost radius is a new tap"
         );
+    }
+
+    #[test]
+    fn failed_send_rolls_back_optimistic_line_and_surfaces_error_code() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "hello".to_string();
+        state.vm.cursor = 5;
+        let text = state.send().unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            1
+        );
+        state.fail_send("E_SEND_ENCRYPT");
+        assert_eq!(state.sent_count, 0, "failed send is not counted as sent");
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            0,
+            "failed outgoing line is removed"
+        );
+        assert_eq!(state.vm.draft, "hello");
+        assert_eq!(state.vm.cursor, 5);
+        assert_eq!(state.vm.status, Status::Error);
+        assert!(state
+            .vm
+            .banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("E_SEND_ENCRYPT"));
+    }
+
+    #[test]
+    fn confirmed_successful_send_keeps_outgoing_line_and_clears_banner() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "sent".to_string();
+        state.vm.cursor = 4;
+        assert_eq!(state.send().as_deref(), Some("sent"));
+        state.confirm_send();
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            1
+        );
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+        assert!(state.vm.draft.is_empty());
     }
 }

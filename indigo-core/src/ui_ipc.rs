@@ -6,10 +6,12 @@
 //! module does not change protocol v3 framing or validation: each UI message
 //! travels inside the existing bounded `MSG_SYNC_BATCH` message type as a
 //! 10-byte UI envelope (`seq u64 BE || kind u16 BE`) followed by a bounded
-//! JSON payload. Command rejections use the existing two-byte `MSG_ERROR`
-//! message with the request id preserved. All malformed, oversized, replayed
-//! or unknown messages fail closed (the server is marked closed and no state
-//! changes).
+//! JSON payload. An acceptance ACK only means the command was queued; the
+//! final outcome is sent as a 2-byte static status/error result envelope
+//! (`UI_KIND_COMMAND_RESULT`). Command rejections use the existing two-byte
+//! `MSG_ERROR` message with the request id preserved. All malformed,
+//! oversized, replayed or unknown messages fail closed (the server is marked
+//! closed and no state changes).
 //!
 //! No key material, tokens, session data or raw message metadata is ever
 //! placed in a [`ViewModel`]: snapshots are built only through
@@ -26,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 use indigo_view_model::{
     encode_ui_envelope_into, parse_ui_envelope, UiCodecError, UiCommand, ViewModel,
     MAX_UI_COMMAND_BYTES, UI_ENVELOPE_LEN, UI_KIND_COMMAND, UI_KIND_COMMAND_ACK,
-    UI_KIND_VIEW_MODEL,
+    UI_KIND_COMMAND_RESULT, UI_KIND_VIEW_MODEL,
 };
 
 use crate::backoff::BackoffState;
@@ -411,6 +413,44 @@ impl<R: Read, W: Write> UiServer<R, W> {
             .ok_or(UiIpcError::SequenceOverflow)?;
         let mut envelope = Zeroizing::new(Vec::with_capacity(UI_ENVELOPE_LEN));
         encode_ui_envelope_into(UI_KIND_COMMAND_ACK, seq, &[], &mut envelope);
+        if protocol::write_message(
+            &mut self.writer,
+            &mut self.seq,
+            MSG_SYNC_BATCH,
+            request_id,
+            &envelope,
+        )
+        .is_err()
+        {
+            self.closed = true;
+            return Err(UiIpcError::Protocol);
+        }
+        self.next_out_seq = seq;
+        Ok(())
+    }
+
+    /// Send the final outcome of an accepted command as a bounded protocol v3
+    /// `MSG_SYNC_BATCH` frame with a 2-byte static status/error code
+    /// (`UI_RESULT_OK` = 0 for success). The UI must not report a send as
+    /// successful until it receives this result or an error.
+    pub fn write_command_result(&mut self, request_id: u32, code: u16) -> Result<(), UiIpcError> {
+        if self.closed {
+            return Err(UiIpcError::Closed);
+        }
+        if request_id == 0 {
+            return Err(UiIpcError::RequestIdMismatch);
+        }
+        let seq = self
+            .next_out_seq
+            .checked_add(1)
+            .ok_or(UiIpcError::SequenceOverflow)?;
+        let mut envelope = Zeroizing::new(Vec::with_capacity(UI_ENVELOPE_LEN + 2));
+        encode_ui_envelope_into(
+            UI_KIND_COMMAND_RESULT,
+            seq,
+            &code.to_be_bytes(),
+            &mut envelope,
+        );
         if protocol::write_message(
             &mut self.writer,
             &mut self.seq,
@@ -939,6 +979,36 @@ mod tests {
         let mut server = UiServer::new(&b"violet-ipc 1 other\n"[..], Vec::<u8>::new());
         assert_eq!(server.accept_peer(), Err(UiIpcError::PeerRejected));
         assert!(server.is_closed());
+    }
+
+    #[test]
+    fn command_result_frame_is_bounded_and_correlated() {
+        let mut output = Vec::new();
+        {
+            let mut server = UiServer::new(Cursor::new(Vec::<u8>::new()), &mut output);
+            assert_eq!(
+                server.write_command_result(0, 0),
+                Err(UiIpcError::RequestIdMismatch)
+            );
+            server
+                .write_command_result(7, indigo_view_model::UI_RESULT_OK)
+                .unwrap();
+            server
+                .write_command_result(8, crate::protocol::E_QUEUE_FULL)
+                .unwrap();
+        }
+        let mut reader: &[u8] = &output;
+        let mut reasm = Reassembler::new();
+        for (request_id, code) in [(7u32, 0u16), (8, crate::protocol::E_QUEUE_FULL)] {
+            let message = protocol::read_message(&mut reader, &mut reasm).unwrap();
+            assert_eq!(message.msg_type, MSG_SYNC_BATCH);
+            assert_eq!(message.request_id, request_id);
+            let (seq, kind, payload) = parse_ui_envelope(&message.body).unwrap();
+            assert!(seq > 0);
+            assert_eq!(kind, UI_KIND_COMMAND_RESULT);
+            assert_eq!(payload, &code.to_be_bytes());
+            assert!(indigo_view_model::validate_ui_payload(kind, payload.len()).is_ok());
+        }
     }
 
     #[test]

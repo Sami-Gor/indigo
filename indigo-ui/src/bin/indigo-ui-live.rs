@@ -80,7 +80,13 @@ fn main() -> ExitCode {
     );
 
     let text_len = COMMAND_TEXT.len();
-    let request_id = match client.emit_send(COMMAND_TEXT.to_string()) {
+    state.vm.draft = COMMAND_TEXT.to_string();
+    state.vm.cursor = COMMAND_TEXT.chars().count();
+    let send_text = match state.send() {
+        Some(text) => text,
+        None => return fail(106, "draft_send"),
+    };
+    let request_id = match client.emit_send(send_text) {
         Ok(request_id) => request_id,
         Err(_) => return fail(106, "emit_send"),
     };
@@ -103,10 +109,33 @@ fn main() -> ExitCode {
         }
         _ => return fail(108, "command_ack"),
     }
+    match client.read_event(&mut state) {
+        Ok(Some(UiClientEvent::CommandFailed {
+            request_id: failed_id,
+            code,
+        })) if failed_id == request_id => {
+            let rolled_back = state.sent_count == 0
+                && state.vm.draft == COMMAND_TEXT
+                && state.vm.status == Status::Error
+                && state
+                    .vm
+                    .banner
+                    .as_deref()
+                    .is_some_and(|b| b.contains("E_AUTH_REQUIRED"));
+            println!(
+                "indigo-ui-live: command_failed request_id={failed_id} code={code} in_flight={} fail_closed=true rolled_back={rolled_back}",
+                client.in_flight()
+            );
+            if !rolled_back {
+                return fail(111, "send_failure_state");
+            }
+        }
+        _ => return fail(110, "command_result"),
+    }
 
     let probe_id = match client.write_oversized_probe_frame_for_test() {
         Ok(request_id) => request_id,
-        Err(_) => return fail(109, "probe_write"),
+        Err(_) => return fail(112, "probe_write"),
     };
     println!(
         "indigo-ui-live: malformed_probe_sent oversized=true request_id={probe_id} payload_len={} max={MAX_UI_COMMAND_BYTES}",
@@ -119,7 +148,7 @@ fn main() -> ExitCode {
                 client.in_flight()
             );
         }
-        _ => return fail(110, "probe_rejection"),
+        _ => return fail(113, "probe_rejection"),
     }
     println!("indigo-ui-live: done exit=0");
     ExitCode::SUCCESS

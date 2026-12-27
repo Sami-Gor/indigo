@@ -11,11 +11,13 @@
 //! changed; the UI payload travels in the existing bounded `MSG_SYNC_BATCH`
 //! message with a 10-byte UI envelope (`seq u64 BE || kind u16 BE`).
 //!
-//! Malformed, oversized, replayed, unknown or wrong-direction messages fail
-//! closed: the client is marked closed, state is not updated and no command
-//! is acknowledged. Serialized command/envelope buffers and wire frames are
-//! held in `Zeroizing` buffers; no message body, token, key or identifier is
-//! ever logged.
+//! Acceptance ACKs are not send success; the client waits for the final
+//! command result (or a rejection/timeout) and rolls back the optimistic UI
+//! send on failure with a static error code. Malformed, oversized, replayed,
+//! unknown or wrong-direction messages fail closed: the client is marked
+//! closed, state is not updated and no command is acknowledged. Serialized
+//! command/envelope buffers and wire frames are held in `Zeroizing` buffers;
+//! no message body, token, key or identifier is ever logged.
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeSet, VecDeque};
@@ -29,12 +31,13 @@ use zeroize::{Zeroize, Zeroizing};
 use indigo_view_model::{
     encode_ui_envelope_into, parse_ui_envelope, validate_ui_payload, UiCodecError, UiCommand,
     ViewModel, MAX_UI_COMMAND_BYTES, UI_ENVELOPE_LEN, UI_KIND_COMMAND, UI_KIND_COMMAND_ACK,
-    UI_KIND_VIEW_MODEL,
+    UI_KIND_COMMAND_RESULT, UI_KIND_VIEW_MODEL, UI_RESULT_OK,
 };
 
 use crate::input::{UiEvent, UiState};
 
 #[allow(dead_code)]
+#[rustfmt::skip]
 #[path = "../../indigo-core/src/protocol.rs"]
 mod protocol;
 
@@ -86,8 +89,44 @@ impl From<UiCodecError> for UiIpcError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiClientEvent {
     ViewModelUpdated,
-    CommandAcknowledged { request_id: u32 },
-    CommandRejected { request_id: u32, code: u16 },
+    /// Command accepted by core and queued for execution (not yet success).
+    CommandAcknowledged {
+        request_id: u32,
+    },
+    CommandRejected {
+        request_id: u32,
+        code: u16,
+    },
+    /// Final command outcome: success was confirmed by core.
+    CommandSucceeded {
+        request_id: u32,
+    },
+    /// Final command outcome: failure with a static error code.
+    CommandFailed {
+        request_id: u32,
+        code: u16,
+    },
+}
+
+fn command_result_code_str(code: u16) -> &'static str {
+    match code {
+        protocol::E_PROTOCOL => "E_PROTOCOL",
+        protocol::E_FRAME_TOO_LARGE => "E_FRAME_TOO_LARGE",
+        protocol::E_PATH_NOT_ALLOWED => "E_PATH_NOT_ALLOWED",
+        protocol::E_EGRESS_BLOCKED => "E_EGRESS_BLOCKED",
+        protocol::E_DNS => "E_DNS",
+        protocol::E_CONNECT => "E_CONNECT",
+        protocol::E_TLS => "E_TLS",
+        protocol::E_HTTP => "E_HTTP",
+        protocol::E_REDIRECT => "E_REDIRECT",
+        protocol::E_RESPONSE_TOO_LARGE => "E_RESPONSE_TOO_LARGE",
+        protocol::E_QUEUE_FULL => "E_QUEUE_FULL",
+        protocol::E_BUSY => "E_BUSY",
+        protocol::E_SYNC_STATE => "E_SYNC_STATE",
+        protocol::E_AUTH_REQUIRED => "E_AUTH_REQUIRED",
+        protocol::E_TIMEOUT => "E_TIMEOUT",
+        _ => "E_COMMAND_FAILED",
+    }
 }
 
 fn wipe_command(command: &mut UiCommand) {
@@ -145,6 +184,8 @@ pub struct UiClient<R: Read, W: Write> {
     last_server_seq: u64,
     outbound: VecDeque<QueuedCommand>,
     in_flight: BTreeSet<u32>,
+    accepted: BTreeSet<u32>,
+    send_requests: BTreeSet<u32>,
     max_queue: usize,
     closed: bool,
 }
@@ -165,6 +206,8 @@ impl<R: Read, W: Write> UiClient<R, W> {
             last_server_seq: 0,
             outbound: VecDeque::new(),
             in_flight: BTreeSet::new(),
+            accepted: BTreeSet::new(),
+            send_requests: BTreeSet::new(),
             max_queue: max_queue.max(1),
             closed: false,
         }
@@ -186,6 +229,7 @@ impl<R: Read, W: Write> UiClient<R, W> {
     /// id; the command is only put on the wire by [`flush_one`](Self::flush_one)
     /// or [`flush_all`](Self::flush_all). A full queue returns `Backpressure`.
     pub fn emit(&mut self, mut command: UiCommand) -> Result<u32, UiIpcError> {
+        let is_send = matches!(command, UiCommand::SendMessage { .. });
         if self.closed {
             wipe_command(&mut command);
             return Err(UiIpcError::Closed);
@@ -219,6 +263,9 @@ impl<R: Read, W: Write> UiClient<R, W> {
             request_id,
             payload,
         });
+        if is_send {
+            self.send_requests.insert(request_id);
+        }
         Ok(request_id)
     }
 
@@ -294,9 +341,31 @@ impl<R: Read, W: Write> UiClient<R, W> {
         Ok(sent)
     }
 
+    /// Fail a pending command after a local timeout/deadline. For a
+    /// `SendMessage` this rolls back the optimistic UI line and surfaces the
+    /// static `E_TIMEOUT` failure code instead of success.
+    pub fn timeout_request(
+        &mut self,
+        state: &mut UiState,
+        request_id: u32,
+    ) -> Result<UiClientEvent, UiIpcError> {
+        let known = self.in_flight.remove(&request_id) || self.accepted.remove(&request_id);
+        if !known {
+            self.closed = true;
+            return Err(UiIpcError::RequestIdMismatch);
+        }
+        if self.send_requests.remove(&request_id) {
+            state.fail_send("E_TIMEOUT");
+        }
+        Ok(UiClientEvent::CommandFailed {
+            request_id,
+            code: protocol::E_TIMEOUT,
+        })
+    }
+
     /// Read one server message, apply a ViewModel update to `state`, or
-    /// surface a command ack/rejection. Any protocol, envelope, payload or
-    /// correlation violation fails closed.
+    /// surface a command ack/rejection/result. Any protocol, envelope,
+    /// payload or correlation violation fails closed.
     pub fn read_event(&mut self, state: &mut UiState) -> Result<Option<UiClientEvent>, UiIpcError> {
         if self.closed {
             return Err(UiIpcError::Closed);
@@ -354,10 +423,43 @@ impl<R: Read, W: Write> UiClient<R, W> {
                             self.closed = true;
                             return Err(UiIpcError::RequestIdMismatch);
                         }
+                        self.accepted.insert(message.request_id);
                         self.last_server_seq = envelope_seq;
                         Ok(Some(UiClientEvent::CommandAcknowledged {
                             request_id: message.request_id,
                         }))
+                    }
+                    UI_KIND_COMMAND_RESULT => {
+                        if let Err(err) = validate_ui_payload(kind, payload.len()) {
+                            self.closed = true;
+                            return Err(UiIpcError::Codec(err));
+                        }
+                        let code = u16::from_be_bytes([payload[0], payload[1]]);
+                        let known = self.accepted.remove(&message.request_id)
+                            || self.in_flight.remove(&message.request_id);
+                        if !known {
+                            self.closed = true;
+                            return Err(UiIpcError::RequestIdMismatch);
+                        }
+                        let was_send = self.send_requests.remove(&message.request_id);
+                        if code == UI_RESULT_OK {
+                            if was_send {
+                                state.confirm_send();
+                            }
+                            self.last_server_seq = envelope_seq;
+                            Ok(Some(UiClientEvent::CommandSucceeded {
+                                request_id: message.request_id,
+                            }))
+                        } else {
+                            if was_send {
+                                state.fail_send(command_result_code_str(code));
+                            }
+                            self.last_server_seq = envelope_seq;
+                            Ok(Some(UiClientEvent::CommandFailed {
+                                request_id: message.request_id,
+                                code,
+                            }))
+                        }
                     }
                     UI_KIND_COMMAND => {
                         self.closed = true;
@@ -378,6 +480,9 @@ impl<R: Read, W: Write> UiClient<R, W> {
                 if !self.in_flight.remove(&message.request_id) {
                     self.closed = true;
                     return Err(UiIpcError::RequestIdMismatch);
+                }
+                if self.send_requests.remove(&message.request_id) {
+                    state.fail_send(command_result_code_str(code));
                 }
                 Ok(Some(UiClientEvent::CommandRejected {
                     request_id: message.request_id,
@@ -801,6 +906,179 @@ mod tests {
         ));
         assert_eq!(client.queued_commands(), 0);
         assert_eq!(client.emit_send("ok".to_string()).unwrap(), 1);
+    }
+
+    #[test]
+    fn rejected_send_surfaces_failure_and_rolls_back_ui_success() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "queued".to_string();
+        state.vm.cursor = 6;
+        let text = state.send().unwrap();
+        assert_eq!(state.sent_count, 1);
+        let mut error_frame = Vec::new();
+        protocol::write_message(
+            &mut error_frame,
+            &mut protocol::SendSeq::new(),
+            protocol::MSG_ERROR,
+            1,
+            &protocol::E_QUEUE_FULL.to_be_bytes(),
+        )
+        .unwrap();
+        let mut writer = Vec::new();
+        let mut client = UiClient::new(error_frame.as_slice(), &mut writer);
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandRejected {
+                request_id: 1,
+                code: protocol::E_QUEUE_FULL,
+            })
+        );
+        assert_eq!(state.sent_count, 0);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            0
+        );
+        assert_eq!(state.vm.draft, "queued");
+        assert_eq!(state.vm.status, Status::Error);
+        assert!(state
+            .vm
+            .banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("E_QUEUE_FULL"));
+        assert_eq!(client.in_flight(), 0);
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn command_result_success_and_failure_surface_to_ui() {
+        // Failure result after acceptance ACK rolls back and reports error.
+        let mut send = protocol::SendSeq::new();
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            1,
+            UI_KIND_COMMAND_ACK,
+            &[],
+        ));
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            2,
+            UI_KIND_COMMAND_RESULT,
+            &protocol::E_TIMEOUT.to_be_bytes(),
+        ));
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "will-fail".to_string();
+        state.vm.cursor = 9;
+        let text = state.send().unwrap();
+        let mut client = UiClient::new(input.as_slice(), Vec::<u8>::new());
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandAcknowledged { request_id: 1 })
+        );
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandFailed {
+                request_id: 1,
+                code: protocol::E_TIMEOUT,
+            })
+        );
+        assert_eq!(state.sent_count, 0);
+        assert_eq!(state.vm.status, Status::Error);
+        assert!(state
+            .vm
+            .banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("E_TIMEOUT"));
+
+        // Success result confirms the optimistic outgoing line.
+        let mut send = protocol::SendSeq::new();
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            1,
+            UI_KIND_COMMAND_ACK,
+            &[],
+        ));
+        input.extend_from_slice(&encode_server_frame(
+            &mut send,
+            1,
+            2,
+            UI_KIND_COMMAND_RESULT,
+            &UI_RESULT_OK.to_be_bytes(),
+        ));
+        let mut state = UiState::new(ViewModel::new(Status::Connecting));
+        state.vm.draft = "will-succeed".to_string();
+        state.vm.cursor = 12;
+        let text = state.send().unwrap();
+        let mut client = UiClient::new(input.as_slice(), Vec::<u8>::new());
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandAcknowledged { request_id: 1 })
+        );
+        assert_eq!(
+            client.read_event(&mut state).unwrap(),
+            Some(UiClientEvent::CommandSucceeded { request_id: 1 })
+        );
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            1
+        );
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+        assert!(state.vm.draft.is_empty());
+    }
+
+    #[test]
+    fn timeout_request_surfaces_e_timeout_failure_for_send() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "timed-out".to_string();
+        state.vm.cursor = 9;
+        let text = state.send().unwrap();
+        let mut writer = Vec::new();
+        let mut client = UiClient::new(std::io::empty(), &mut writer);
+        assert_eq!(client.emit_send(text).unwrap(), 1);
+        assert_eq!(client.flush_all().unwrap(), 1);
+        assert_eq!(client.in_flight(), 1);
+        assert_eq!(
+            client.timeout_request(&mut state, 1).unwrap(),
+            UiClientEvent::CommandFailed {
+                request_id: 1,
+                code: protocol::E_TIMEOUT,
+            }
+        );
+        assert_eq!(client.in_flight(), 0);
+        assert_eq!(state.sent_count, 0);
+        assert_eq!(state.vm.draft, "timed-out");
+        assert_eq!(state.vm.status, Status::Error);
+        assert!(state
+            .vm
+            .banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("E_TIMEOUT"));
+        assert!(client.timeout_request(&mut state, 1).is_err());
     }
 
     #[cfg(feature = "live-ui-proof")]

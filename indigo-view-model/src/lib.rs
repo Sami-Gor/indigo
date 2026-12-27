@@ -184,6 +184,10 @@ pub const UI_ENVELOPE_LEN: usize = 10;
 pub const UI_KIND_VIEW_MODEL: u16 = 1;
 pub const UI_KIND_COMMAND: u16 = 2;
 pub const UI_KIND_COMMAND_ACK: u16 = 3;
+/// Final command result: 2-byte big-endian status/error code (`UI_RESULT_OK`
+/// for success, a static protocol error code otherwise).
+pub const UI_KIND_COMMAND_RESULT: u16 = 4;
+pub const UI_RESULT_OK: u16 = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiCodecError {
@@ -254,6 +258,13 @@ pub fn validate_ui_payload(kind: u16, payload_len: usize) -> Result<(), UiCodecE
                 Ok(())
             } else {
                 Err(UiCodecError::Malformed("command ack payload"))
+            }
+        }
+        UI_KIND_COMMAND_RESULT => {
+            if payload_len == 2 {
+                Ok(())
+            } else {
+                Err(UiCodecError::Malformed("command result payload"))
             }
         }
         _ => Err(UiCodecError::Invalid("unknown ui message kind")),
@@ -460,6 +471,10 @@ mod tests {
         assert!(parse_ui_envelope(&envelope[..UI_ENVELOPE_LEN - 1]).is_err());
         assert!(validate_ui_payload(UI_KIND_COMMAND_ACK, 0).is_ok());
         assert!(validate_ui_payload(UI_KIND_COMMAND_ACK, 1).is_err());
+        assert!(validate_ui_payload(UI_KIND_COMMAND_RESULT, 2).is_ok());
+        assert!(validate_ui_payload(UI_KIND_COMMAND_RESULT, 0).is_err());
+        assert!(validate_ui_payload(UI_KIND_COMMAND_RESULT, 3).is_err());
+        assert_eq!(UI_RESULT_OK, 0);
         assert!(validate_ui_payload(UI_KIND_VIEW_MODEL, MAX_VIEW_MODEL_BYTES).is_ok());
         assert!(validate_ui_payload(UI_KIND_VIEW_MODEL, MAX_VIEW_MODEL_BYTES + 1).is_err());
         assert!(validate_ui_payload(UI_KIND_COMMAND, MAX_UI_COMMAND_BYTES + 1).is_err());

@@ -60,6 +60,7 @@ REQUIRED_MARKERS = [
     ("core_peer_accepted", r"indigo-core-live: peer_accepted identity=indigo-ui ok=true"),
     ("core_initial_view_model", r"indigo-core-live: initial_view_model_published seq=1 updates=1 status=online transcript_lines=1 sanitized=true"),
     ("core_command_received", r"indigo-core-live: command_received request_id=1 type=SendMessage text_len=14 queued=true ack_sent=true handler_pending=0"),
+    ("core_command_result", r"indigo-core-live: command_result request_id=1 code=14 fail_closed=true"),
     ("core_malformed_rejected", r"indigo-core-live: malformed_frame_rejected fail_closed=true oversized=true reason=oversized_ui_payload payload_len=16385 max=16384 server_closed=true handler_pending=0 state_unchanged=true"),
     ("core_done", r"indigo-core-live: done exit=0"),
     ("core_exit_0", r"indigo-core \(pid (\d+)\) exited with status 0"),
@@ -70,6 +71,7 @@ REQUIRED_MARKERS = [
     ("ui_frame_rendered", r"indigo-ui-live: frame_rendered frame_hash=[0-9a-f]{16} band_zero=true status=online transcript_lines=1 width=720 height=1600 band_rows=32 presented=true"),
     ("ui_command_sent", r"indigo-ui-live: command_sent request_id=1 type=SendMessage text_len=14 flushed=1 in_flight=1"),
     ("ui_command_ack", r"indigo-ui-live: command_ack request_id=1 in_flight=0 acked=true"),
+    ("ui_command_failed", r"indigo-ui-live: command_failed request_id=1 code=14 in_flight=0 fail_closed=true rolled_back=true"),
     ("ui_probe_sent", r"indigo-ui-live: malformed_probe_sent oversized=true request_id=2 payload_len=16385 max=16384"),
     ("ui_probe_rejected", r"indigo-ui-live: malformed_probe_rejected request_id=2 code=2 fail_closed=true in_flight=0"),
     ("ui_done", r"indigo-ui-live: done exit=0"),
@@ -327,10 +329,14 @@ try:
         sent = wait_line("indigo-ui-live: command_sent request_id=1 type=SendMessage text_len=14 flushed=1 in_flight=1", 60, "ui_command_sent")
         recv = wait_line("indigo-core-live: command_received request_id=1 type=SendMessage text_len=14 queued=true ack_sent=true handler_pending=0", 60, "core_command_received")
         ack = wait_line("indigo-ui-live: command_ack request_id=1 in_flight=0 acked=true", 60, "ui_command_ack")
+        result = wait_line("indigo-core-live: command_result request_id=1 code=14 fail_closed=true", 60, "core_command_result")
+        failed = wait_line("indigo-ui-live: command_failed request_id=1 code=14 in_flight=0 fail_closed=true rolled_back=true", 60, "ui_command_failed")
         return (
-            ["typed_sendmessage_emitted", "core_command_received", "correlated_ack_received"],
+            ["typed_sendmessage_emitted", "core_command_received", "correlated_ack_received",
+             "send_failure_result_surfaced", "ui_send_failure_rolled_back"],
             {"request_id": 1, "command": "SendMessage", "text_len": 14,
-             "ack": True, "ui_after_ack": ack},
+             "ack": True, "result_code": 14, "result_failed": True,
+             "rolled_back": True, "ui_after_ack": ack, "ui_after_result": failed},
         )
 
     def l4():
