@@ -169,8 +169,32 @@ jobs:
             --md live-ipc-e2e.md \
             --logs-dir logs-live-ipc
 
+      - name: Verify guest log scans are clean
+        run: |
+          python3 - <<'PY'
+          import json
+          import sys
+
+          for path in ("stage3-e2e.json", "live-ipc-e2e.json"):
+              with open(path, encoding="utf-8") as fh:
+                  data = json.load(fh)
+              scans = data.get("guest_log_scans")
+              if not isinstance(scans, dict) or not scans:
+                  sys.exit(f"{path}: missing guest_log_scans")
+              entries = [scans] if "clean" in scans else list(scans.values())
+              for entry in entries:
+                  if not isinstance(entry, dict) or entry.get("clean") is not True or entry.get("hits"):
+                      sys.exit(f"{path}: guest log scan not clean: {entry.get('hits')}")
+              if data.get("result") != "PASS":
+                  sys.exit(f"{path}: journey result is not PASS")
+          print("stage3-e2e: guest log scans clean; evidence upload allowed")
+          PY
+
       - name: Upload Stage 3 E2E evidence
-        if: always()
+        # Never upload raw guest logs/screenshots with `if: always()`: the
+        # journey steps fail closed on guest-log secret/content scan hits and
+        # the scan verification step above must pass first.
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stage3-e2e-evidence
