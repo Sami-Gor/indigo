@@ -74,12 +74,26 @@ impl From<io::Error> for FrameError {
     }
 }
 
+/// Shared request-host grammar for encode and decode.
+///
+/// A valid host is a non-empty ASCII string of at most [`MAX_HOST`] bytes
+/// containing only alphanumeric characters and `.`, `-`, `:`, `[`, or `]`
+/// (covering DNS names, optional `host:port`, and bracketed IPv6 literals).
+/// Any other byte (including controls, spaces, `!`, `@`, and `/`) fails closed.
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOST
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
 /// Encode a framed request (outer 4-byte length + request payload).
 pub fn encode_request(path: &str, host: &str) -> Result<Vec<u8>, FrameError> {
     if path.is_empty() || path.len() > MAX_PATH || !path.starts_with('/') || path.bytes().any(|b| b == 0 || b == b' ' || b == b'\r' || b == b'\n') {
         return Err(FrameError::Malformed("invalid request path"));
     }
-    if host.is_empty() || host.len() > MAX_HOST || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':' || b == b'[' || b == b']') {
+    if !valid_host(host) {
         return Err(FrameError::Malformed("invalid request host"));
     }
     let need = 6 + path.len() + host.len();
@@ -155,7 +169,7 @@ pub fn decode_request(payload: &[u8]) -> Result<(String, String), FrameError> {
     if !path.starts_with('/') || !path.bytes().all(|b| !b.is_ascii_control() && b != b' ') {
         return Err(FrameError::Malformed("request path syntax"));
     }
-    if host.is_empty() || host.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'/' || b == b'@') {
+    if !valid_host(host) {
         return Err(FrameError::Malformed("request host syntax"));
     }
     Ok((path.to_string(), host.to_string()))
@@ -280,5 +294,59 @@ mod tests {
         // Mutate the host bytes to a forbidden character without changing lengths.
         payload[6 + 3] = b'@';
         assert!(matches!(decode_request(&payload), Err(FrameError::Malformed(_))));
+    }
+
+    fn request_payload_with_host(path: &str, host: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + path.len() + host.len());
+        out.push(PROTOCOL_VERSION);
+        out.push(KIND_HTTP_GET);
+        out.extend_from_slice(&(path.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        out.extend_from_slice(path.as_bytes());
+        out.extend_from_slice(host.as_bytes());
+        out
+    }
+
+    #[test]
+    fn request_host_grammar_is_shared_by_encode_and_decode() {
+        let valid = vec![
+            "matrix.org".to_string(),
+            "aA0".to_string(),
+            "host-name.example".to_string(),
+            "host:8448".to_string(),
+            "[2001:db8::1]".to_string(),
+            "[::1]:8448".to_string(),
+            "a".repeat(MAX_HOST),
+            ".".to_string(),
+            "-".to_string(),
+            ":".to_string(),
+            "[".to_string(),
+            "]".to_string(),
+        ];
+        let invalid = vec![
+            String::new(),
+            "bad!".to_string(),
+            "user@host".to_string(),
+            "bad/host".to_string(),
+            "bad host".to_string(),
+            "bad\nhost".to_string(),
+            "bad\thost".to_string(),
+            "bad\u{0}host".to_string(),
+            "bad\u{7f}host".to_string(),
+            "bad%20host".to_string(),
+            "hé".to_string(),
+            "a".repeat(MAX_HOST + 1),
+        ];
+        for host in valid.iter().chain(invalid.iter()) {
+            let payload = request_payload_with_host("/ok", host);
+            let encode_ok = encode_request("/ok", host).is_ok();
+            let decode_ok = decode_request(&payload).is_ok();
+            assert_eq!(encode_ok, decode_ok, "encode/decode disagree for {host:?}");
+            if valid.contains(host) {
+                assert!(encode_ok && decode_ok, "valid host rejected: {host:?}");
+            } else {
+                assert!(!encode_ok && !decode_ok, "invalid host accepted: {host:?}");
+            }
+        }
     }
 }
