@@ -4,7 +4,7 @@ members = ["indigo-core", "indigo-net", "indigo-ui", "indigo-view-model", "xtask
 exclude = ["vendor/matrix-sdk-sqlite", "fuzz"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0-alpha.3"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
