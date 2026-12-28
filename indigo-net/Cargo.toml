@@ -16,6 +16,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 rustix = { version = "1.1", features = ["net"] }
+indigo-framing = { path = "../framing", version = "0.1.0-alpha.3" }
 getrandom = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"

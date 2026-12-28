@@ -1,0 +1,17 @@
+[package]
+name = "indigo-framing"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.96"
+license = "Apache-2.0"
+description = "Bounded length-prefixed request/response framing for IPC and HTTP-style payloads."
+repository = "https://github.com/Sami-Gor/indigo"
+readme = "README.md"
+keywords = ["framing", "ipc", "codec", "network", "protocol"]
+categories = ["encoding", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
