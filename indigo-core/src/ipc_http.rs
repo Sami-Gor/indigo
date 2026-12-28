@@ -26,6 +26,7 @@ pub enum IpcHttpError {
     BadResponse,
     RequestIdMismatch,
     RemoteError(u16),
+    PingLimit,
 }
 
 impl fmt::Display for IpcHttpError {
@@ -38,6 +39,7 @@ impl fmt::Display for IpcHttpError {
             IpcHttpError::BadResponse => write!(f, "ipc http: unexpected message"),
             IpcHttpError::RequestIdMismatch => write!(f, "ipc http: request id mismatch"),
             IpcHttpError::RemoteError(c) => write!(f, "ipc http: remote error code {c}"),
+            IpcHttpError::PingLimit => write!(f, "ipc http: ping limit exceeded"),
         }
     }
 }
@@ -82,9 +84,16 @@ impl fmt::Debug for HttpReply {
     }
 }
 
+/// Maximum `MSG_PONG` replies sent before failing a PING flood closed.
+const MAX_PING_REPLIES: usize = 8;
+/// Hard cap on total IPC messages read while waiting for one reply.
+const MAX_READ_ITERATIONS: usize = 16;
+
 /// Send one bounded `HTTP_REQUEST` and wait for its `HTTP_RESPONSE`.
 /// `request_id` correlates the reply; a mismatched id or any other reply type
-/// fails closed. A `MSG_ERROR` reply surfaces its numeric code only.
+/// fails closed. A `MSG_ERROR` reply surfaces its numeric code only, and one
+/// carrying a mismatched request id fails closed. PING replies are bounded so
+/// a peer cannot hold the request open indefinitely.
 /// `session` is the connection's per-session frame sequence and `reasm` its
 /// persistent reassembler, so a replayed frame is rejected across calls.
 pub fn send_request<R: Read, W: Write>(
@@ -99,7 +108,13 @@ pub fn send_request<R: Read, W: Write>(
     let wrote = protocol::write_message(writer, session, MSG_HTTP_REQUEST, request_id, &encoded);
     encoded.zeroize();
     wrote.map_err(|_| IpcHttpError::Write)?;
+    let mut ping_replies = 0usize;
+    let mut iterations = 0usize;
     loop {
+        iterations += 1;
+        if iterations > MAX_READ_ITERATIONS {
+            return Err(IpcHttpError::PingLimit);
+        }
         let msg = protocol::read_message(reader, reasm).map_err(|_| IpcHttpError::Read)?;
         match msg.msg_type {
             MSG_HTTP_RESPONSE => {
@@ -118,17 +133,22 @@ pub fn send_request<R: Read, W: Write>(
                 return Ok(HttpReply { status, body });
             }
             MSG_ERROR => {
-                if msg.request_id == request_id {
-                    let code = if msg.body.len() == 2 {
-                        u16::from_be_bytes([msg.body[0], msg.body[1]])
-                    } else {
-                        0
-                    };
-                    return Err(IpcHttpError::RemoteError(code));
+                if msg.request_id != request_id {
+                    return Err(IpcHttpError::RequestIdMismatch);
                 }
+                let code = if msg.body.len() == 2 {
+                    u16::from_be_bytes([msg.body[0], msg.body[1]])
+                } else {
+                    0
+                };
+                return Err(IpcHttpError::RemoteError(code));
             }
             MSG_PING => {
-                // Keep the stream alive if the peer ever pings.
+                // Keep the stream alive for a bounded number of peer pings.
+                ping_replies += 1;
+                if ping_replies > MAX_PING_REPLIES {
+                    return Err(IpcHttpError::PingLimit);
+                }
                 let _ = protocol::write_message(writer, session, MSG_PONG, msg.request_id, &[]);
             }
             _ => return Err(IpcHttpError::BadResponse),
@@ -278,5 +298,89 @@ mod tests {
         let after = r.last_reset_buf_for_test().expect("reset kept wiped buffer for test");
         assert_eq!(after.len(), before.len());
         assert!(after.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ping_flood_is_bounded_and_mismatched_error_fails_closed() {
+        let req = AuthorizedRequest::build(
+            METHOD_GET,
+            "/_matrix/client/v3/account/whoami".to_string(),
+            RequestAuth::Unauthenticated,
+            Vec::new(),
+        )
+        .unwrap();
+
+        // A PING flood is capped: at most MAX_PING_REPLIES PONGs, then fail.
+        let mut stream = Vec::new();
+        let mut seq = SendSeq::new();
+        for id in 0..=MAX_PING_REPLIES {
+            protocol::write_message(&mut stream, &mut seq, MSG_PING, id as u32, &[]).unwrap();
+        }
+        protocol::write_message(&mut stream, &mut seq, MSG_HTTP_RESPONSE, 7, &[0, 200]).unwrap();
+        let mut rd: &[u8] = &stream;
+        let mut wr = Vec::new();
+        assert_eq!(
+            send_request(
+                &mut rd,
+                &mut wr,
+                &mut Reassembler::new(),
+                &mut SendSeq::new(),
+                7,
+                &req
+            )
+            .unwrap_err(),
+            IpcHttpError::PingLimit
+        );
+        let mut rr: &[u8] = &wr;
+        let mut reasm = Reassembler::new();
+        let first = protocol::read_message(&mut rr, &mut reasm).unwrap();
+        assert_eq!(first.msg_type, MSG_HTTP_REQUEST);
+        let mut pongs = 0usize;
+        while let Ok(msg) = protocol::read_message(&mut rr, &mut reasm) {
+            assert_eq!(msg.msg_type, MSG_PONG);
+            pongs += 1;
+        }
+        assert_eq!(pongs, MAX_PING_REPLIES);
+
+        // A few PINGs followed by the matching response still succeed.
+        let mut stream = Vec::new();
+        let mut seq = SendSeq::new();
+        for id in 0..3 {
+            protocol::write_message(&mut stream, &mut seq, MSG_PING, id, &[]).unwrap();
+        }
+        protocol::write_message(&mut stream, &mut seq, MSG_HTTP_RESPONSE, 7, &[0, 200]).unwrap();
+        let mut rd: &[u8] = &stream;
+        let mut wr = Vec::new();
+        let reply = send_request(
+            &mut rd,
+            &mut wr,
+            &mut Reassembler::new(),
+            &mut SendSeq::new(),
+            7,
+            &req,
+        )
+        .unwrap();
+        assert_eq!(reply.status, 200);
+
+        // MSG_ERROR with a mismatched request id fails closed, even when a
+        // valid response follows.
+        let mut stream = Vec::new();
+        let mut seq = SendSeq::new();
+        protocol::write_message(&mut stream, &mut seq, MSG_ERROR, 8, &4u16.to_be_bytes()).unwrap();
+        protocol::write_message(&mut stream, &mut seq, MSG_HTTP_RESPONSE, 7, &[0, 200]).unwrap();
+        let mut rd: &[u8] = &stream;
+        let mut wr = Vec::new();
+        assert_eq!(
+            send_request(
+                &mut rd,
+                &mut wr,
+                &mut Reassembler::new(),
+                &mut SendSeq::new(),
+                7,
+                &req
+            )
+            .unwrap_err(),
+            IpcHttpError::RequestIdMismatch
+        );
     }
 }

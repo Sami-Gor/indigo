@@ -26,7 +26,7 @@ use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use indigo_core::auth::{AccessToken, AuthorizedRequest, RequestAuth};
 use indigo_core::guard::{self, GuardHandle, RealEnv};
@@ -38,6 +38,7 @@ use indigo_core::protocol;
 use indigo_core::secret::SecretString;
 use indigo_core::store::{self, PersistentStore, Session, STORE_ROOT};
 use indigo_core::sync;
+use indigo_core::transcript;
 use indigo_ui::fb::{self, RawEvent, Screen};
 use indigo_ui::input::{
     UiEvent, UiState, FOCUS_GAINED, FOCUS_LOST, LIFECYCLE, LIFECYCLE_QUIT, TEXT, TOUCH_DOWN,
@@ -58,7 +59,7 @@ const KEYS_UPLOAD_PATH: &str = "/_matrix/client/v3/keys/upload";
 const NEXT_BATCH_KEY: &str = "indigo.e2e.next_batch";
 const TRANSCRIPT_KEY: &str = "indigo.e2e.transcript";
 const BOOT_COUNT_KEY: &str = "indigo.e2e.boots";
-const E2E_SYNC_FILTER: &str = r#"{"room":{"timeline":{"limit":8}}}"#;
+const E2E_SYNC_FILTER: &str = sync::STAGE3_SYNC_FILTER_JSON;
 const POLL_TIMEOUT_MS: i32 = 33;
 
 fn transcript_digest(lines: &[Line]) -> String {
@@ -88,12 +89,18 @@ fn sync_path_initial_filtered() -> String {
     )
 }
 
-fn sync_path_since_filtered(since: &str) -> String {
-    format!(
-        "{SYNC_PATH}?timeout=0&since={}&filter={}",
-        url_encode(since),
-        url_encode(E2E_SYNC_FILTER)
-    )
+fn sync_path_since_filtered(since: &str) -> Result<String, sync::SyncError> {
+    sync::sync_path_since_filtered(since, E2E_SYNC_FILTER)
+}
+
+/// Wall-clock epoch milliseconds: outbox timestamps and age/retry caps stay
+/// comparable across restarts (unlike process uptime).
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(1)
+        .max(1)
 }
 
 struct E2eNet {
@@ -189,14 +196,9 @@ struct CoreState {
     session: Session,
     guard: GuardHandle,
     outbox: OutboundQueue,
-    start: Instant,
 }
 
 impl CoreState {
-    fn now_ms(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64 + 1
-    }
-
     fn fail_outbox(&mut self, queue_id: u64, code: &'static str) -> &'static str {
         let _ = self.outbox.mark_failed(queue_id, code);
         code
@@ -204,6 +206,15 @@ impl CoreState {
 
     async fn send_message(&mut self, text: &str) -> Result<SendReport, &'static str> {
         let room = RoomId::parse(&self.cfg.room_id).map_err(|_| "E_SEND_ROOM")?;
+        if let Some(since) = self
+            .machine
+            .load_custom_string(NEXT_BATCH_KEY)
+            .await
+            .ok()
+            .flatten()
+        {
+            sync_path_since_filtered(&since).map_err(|_| "E_SEND_SYNC_PATH")?;
+        }
         // Ensure the outbound Megolm session exists / is usable before
         // encrypting: matrix-sdk-crypto's encrypt asserts the session has not
         // expired (the guest wall clock may not be SNTP-synced yet on resume),
@@ -217,7 +228,7 @@ impl CoreState {
             .encrypt_room_content(&room, text)
             .await
             .map_err(send_machine_error)?;
-        let now = self.now_ms();
+        let now = now_ms();
         let record = self
             .outbox
             .enqueue_new(&self.cfg.room_id, "m.room.encrypted", content.clone(), now)
@@ -290,7 +301,7 @@ impl CoreState {
         let mut encrypted_events = 0usize;
         if (200..=299).contains(&status) {
             if let Ok(Some(since)) = self.machine.load_custom_string(NEXT_BATCH_KEY).await {
-                let path = sync_path_since_filtered(&since);
+                let path = sync_path_since_filtered(&since).map_err(|_| "E_SEND_SYNC_PATH")?;
                 if let Ok(mut reply) = self
                     .net
                     .send(protocol::METHOD_GET, &path, Some(&token), &[])
@@ -351,7 +362,6 @@ struct App {
     core: Option<CoreState>,
     fresh: bool,
     session_creating: bool,
-    start: Instant,
     done: bool,
 }
 
@@ -606,7 +616,6 @@ impl App {
             session: restored,
             guard: handle,
             outbox,
-            start: self.start,
         };
         core.log_session_files();
         self.core = Some(core);
@@ -652,6 +661,9 @@ impl App {
         let older = fs::read(store::session_path(root)).map_err(|_| (74, "session older read"))?;
         let stored_before = store::load_session_epoch(root).map_err(|_| (74, "epoch before"))?;
         let session = store::load_session(root, &pass).map_err(|_| (74, "session restore"))?;
+        session
+            .verify_homeserver(&cfg.hostname)
+            .map_err(|_| (74, "session homeserver"))?;
         let stored_after = store::load_session_epoch(root).map_err(|_| (74, "epoch after"))?;
         let claimed_epoch = stored_after;
         let record_epoch_after = stored_after.saturating_add(1);
@@ -697,12 +709,19 @@ impl App {
         if !identity_match {
             return Err((78, "identity mismatch"));
         }
-        let transcript_json = machine
+        if let Some(since) = machine
+            .load_custom_string(NEXT_BATCH_KEY)
+            .await
+            .map_err(|_| (80, "next_batch load"))?
+        {
+            sync_path_since_filtered(&since).map_err(|_| (80, "next_batch invalid"))?;
+        }
+        let transcript_raw = machine
             .load_custom_string(TRANSCRIPT_KEY)
             .await
-            .map_err(|_| (79, "transcript load"))?
-            .unwrap_or_else(|| "[]".to_string());
-        let transcript: Vec<Line> = serde_json::from_str(&transcript_json).unwrap_or_default();
+            .map_err(|_| (79, "transcript load"))?;
+        let transcript = transcript::parse_persisted_transcript(transcript_raw.as_deref())
+            .map_err(|reason| (79, reason))?;
         let outbox = OutboundQueue::open(root, &pass, QueueCaps::default())
             .map_err(|_| (90, "outbox open"))?;
         let boots = machine
@@ -742,7 +761,6 @@ impl App {
             session,
             guard: handle,
             outbox,
-            start: self.start,
         };
         self.core = Some(core);
         Ok(())
@@ -960,7 +978,6 @@ async fn run_app() -> Result<ExitCode, (u8, &'static str)> {
             core: None,
             fresh: true,
             session_creating: false,
-            start: Instant::now(),
             done: false,
         }
     } else {
@@ -976,7 +993,6 @@ async fn run_app() -> Result<ExitCode, (u8, &'static str)> {
             core: None,
             fresh: false,
             session_creating: false,
-            start: Instant::now(),
             done: false,
         }
     };

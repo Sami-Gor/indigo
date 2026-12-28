@@ -806,6 +806,9 @@ mod stage2_cp3 {
 
         // Restore the encrypted session record with the correct passphrase.
         let mut session = store::load_session(root, &pass).map_err(|_| (74, "session restore"))?;
+        session
+            .verify_homeserver(&cfg.hostname)
+            .map_err(|_| (74, "session homeserver"))?;
         let restored_token = AccessToken::parse(session.access_token_str()).map_err(|_| (74, "token parse"))?;
         println!("indigo-core: session_restore files=2 fields_match=true token_redacted=true");
 
@@ -1106,8 +1109,8 @@ mod stage2_cp4 {
         format!("{SYNC_PATH}?timeout=0&filter={}", url_encode(SYNC_FILTER_JSON))
     }
 
-    pub(crate) fn sync_path_since(since: &str) -> String {
-        format!("{SYNC_PATH}?timeout=0&since={}", url_encode(since))
+    pub(crate) fn sync_path_since(since: &str) -> Result<String, sync::SyncError> {
+        sync::sync_path_since(since)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1341,7 +1344,7 @@ mod stage2_cp4 {
         );
 
         // 5. Incremental GET /sync with since=<next_batch>.
-        let path1 = sync_path_since(&next_batch1);
+        let path1 = sync_path_since(&next_batch1).map_err(|_| (82, "sync incremental path"))?;
         let mut reply = send_http(&mut reader, &mut writer, &mut reasm, &mut tx_seq, next_id, protocol::METHOD_GET, &path1, Some(&login_ok.access_token), &[])?;
         next_id += 1;
         if reply.status != 200 {
@@ -1503,6 +1506,9 @@ mod stage2_cp4 {
 
         // Restore encrypted session with the correct passphrase.
         let mut session = store::load_session(root, &pass).map_err(|_| (74, "session restore"))?;
+        session
+            .verify_homeserver(&cfg.hostname)
+            .map_err(|_| (74, "session homeserver"))?;
         let restored_token = AccessToken::parse(session.access_token_str()).map_err(|_| (74, "token parse"))?;
         println!("indigo-core: session_restore files=2 fields_match=true token_redacted=true");
 
@@ -1557,7 +1563,7 @@ mod stage2_cp4 {
         // Live incremental sync with the restored next_batch (also exercises
         // the restored token as bearer grant).
         let since = next_batch.clone().ok_or((80, "missing next_batch"))?;
-        let path = sync_path_since(&since);
+        let path = sync_path_since(&since).map_err(|_| (80, "boot2 sync path"))?;
         let mut reply = send_http(&mut reader, &mut writer, &mut reasm, &mut tx_seq, 1, protocol::METHOD_GET, &path, Some(&restored_token), &[])?;
         if reply.status != 200 {
             println!("indigo-core: boot2_sync_incremental status={}", reply.status);
@@ -2177,6 +2183,9 @@ mod stage2_cp2 {
                 return Err((75, "boot2 session"));
             }
         };
+        session
+            .verify_homeserver(CP2_HOMESERVER)
+            .map_err(|_| (75, "boot2 session homeserver"))?;
         let session_identity_match = session.identity_hash == hash;
         let counter = machine.load_custom_u64(CP2_COUNTER_KEY).await.ok().flatten().unwrap_or(0);
         let megolm_usable = machine.encrypt_probe_message(&room, CP2_CANARY_BODY).await.unwrap_or(false);

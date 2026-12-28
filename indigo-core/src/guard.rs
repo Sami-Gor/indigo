@@ -744,10 +744,19 @@ fn reclaim_locked(
     })
 }
 
-/// Release a guard held by this process: remove the record, then the lock
-/// directory, and fsync the parent. Returns an error (fail closed) if any
-/// step fails.
+/// Release a guard held by this process: re-read the lock record and verify
+/// this handle's `instance_nonce` and `pid` still match before removing the
+/// record, then the lock directory, and fsync the parent. Returns an error
+/// (fail closed) if ownership changed or any step fails.
 pub fn release(env: &mut dyn GuardEnv, handle: &GuardHandle) -> Result<(), GuardError> {
+    let raw = env
+        .read_small(&handle.record_path, MAX_RECORD_BYTES)
+        .map_err(|_| GuardError::Io("release_read_record"))?
+        .ok_or(GuardError::Busy("guard_record_missing"))?;
+    let rec = GuardRecord::parse(&raw).ok_or(GuardError::Busy("guard_record_corrupt"))?;
+    if rec.instance_nonce != handle.record.instance_nonce || rec.pid != handle.record.pid {
+        return Err(GuardError::Busy("guard_not_owner"));
+    }
     env.remove_file(&handle.record_path).map_err(|_| GuardError::Io("release_unlink_record"))?;
     env.remove_dir(&handle.guard_dir).map_err(|_| GuardError::Io("release_rmdir"))?;
     env.fsync_dir(&handle.root).map_err(|_| GuardError::Io("release_fsync_root"))?;
@@ -1110,6 +1119,55 @@ mod tests {
         assert_eq!(String::from_utf8(env.files[&env.marker_path()].clone()).unwrap(), format!("{}\n", hex16(&[0xaa; 16])));
         // No cleanup marker left behind.
         assert!(!env.files.contains_key(&env.cleanup_path()));
+        release(&mut env, &h).unwrap();
+        assert!(!env.files.contains_key(&env.rec_path()));
+        assert!(!env.dirs.contains(&env.guard_dir()));
+    }
+
+    #[test]
+    fn release_requires_matching_nonce_and_pid_record() {
+        let mut env = MemEnv::new();
+        let h = acquire(&mut env, MemEnv::root()).unwrap();
+
+        // Different instance nonce: fail closed, leave record and lock dir.
+        let mut other_nonce = h.record;
+        other_nonce.instance_nonce = [0xee; 16];
+        env.files.insert(env.rec_path(), other_nonce.encode());
+        assert_eq!(
+            release(&mut env, &h).unwrap_err(),
+            GuardError::Busy("guard_not_owner")
+        );
+        assert!(env.files.contains_key(&env.rec_path()));
+        assert!(env.dirs.contains(&env.guard_dir()));
+
+        // Different pid: fail closed too.
+        let mut other_pid = h.record;
+        other_pid.pid = h.record.pid + 1;
+        env.files.insert(env.rec_path(), other_pid.encode());
+        assert_eq!(
+            release(&mut env, &h).unwrap_err(),
+            GuardError::Busy("guard_not_owner")
+        );
+        assert!(env.files.contains_key(&env.rec_path()));
+
+        // Corrupt record fails closed without unlinking.
+        env.files.insert(env.rec_path(), b"garbage\n".to_vec());
+        assert_eq!(
+            release(&mut env, &h).unwrap_err(),
+            GuardError::Busy("guard_record_corrupt")
+        );
+        assert!(env.dirs.contains(&env.guard_dir()));
+
+        // Missing record fails closed without removing the lock directory.
+        env.files.remove(&env.rec_path());
+        assert_eq!(
+            release(&mut env, &h).unwrap_err(),
+            GuardError::Busy("guard_record_missing")
+        );
+        assert!(env.dirs.contains(&env.guard_dir()));
+
+        // Matching record (same nonce and pid) releases normally.
+        env.files.insert(env.rec_path(), h.record.encode());
         release(&mut env, &h).unwrap();
         assert!(!env.files.contains_key(&env.rec_path()));
         assert!(!env.dirs.contains(&env.guard_dir()));
