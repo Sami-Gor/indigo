@@ -1,0 +1,27 @@
+[package]
+name = "indigo-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.indigo-core]
+path = "../indigo-core"
+
+[dependencies.indigo-net]
+path = "../indigo-net"
+
+[[bin]]
+name = "protocol_decode"
+path = "fuzz_targets/protocol_decode.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = true
