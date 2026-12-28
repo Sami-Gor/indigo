@@ -14,7 +14,7 @@
 //! Unsafe FFI is confined to this module; every other module keeps safe Rust.
 #![allow(unsafe_code)]
 
-use crate::render::{Frame, BAND_ROWS, HEIGHT, WIDTH};
+use crate::render::{Frame, BAND_ROWS};
 
 /// VioletOS BGRA8888 surface format reported by `SCREEN_IOC_INFO`.
 pub const FORMAT_BGRA8888: u32 = 1;
@@ -178,6 +178,7 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use super::*;
+    use crate::render::{HEIGHT, WIDTH};
     use std::io;
 
     #[derive(Debug, Clone, Copy, Default)]
@@ -349,6 +350,7 @@ pub fn wait_readable(_file: &std::fs::File, _timeout_ms: i32) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{HEIGHT, WIDTH};
 
     fn valid_info() -> SurfaceInfo {
         SurfaceInfo {
