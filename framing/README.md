@@ -1,5 +1,8 @@
 # indigo-framing
 
+[![crates.io](https://img.shields.io/badge/crates.io-0.1.0--alpha.4-blue)](https://crates.io/crates/indigo-framing/0.1.0-alpha.4)
+[![docs.rs](https://docs.rs/indigo-framing/0.1.0-alpha.4/badge.svg)](https://docs.rs/indigo-framing/0.1.0-alpha.4)
+
 Bounded length-prefixed request/response framing for IPC and HTTP-style payloads.
 
 `indigo-framing` is a small, dependency-free (standard-library-only) codec for
