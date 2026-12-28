@@ -903,7 +903,7 @@ name = "indigo-core"
 version = "0.0.0"
 dependencies = [
  "chacha20poly1305",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "indigo-ui",
  "indigo-view-model",
  "libc",
@@ -925,7 +925,7 @@ dependencies = [
 name = "indigo-net"
 version = "0.0.0"
 dependencies = [
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "rustix",
  "rustls",
  "serde_json",
