@@ -22,6 +22,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -50,6 +51,83 @@ const MAX_PEER_IDENTITY_LINE: usize = 128;
 pub const MAX_PENDING_VIEW_MODELS: usize = 4;
 /// Maximum queued typed commands before the handler reports backpressure.
 pub const MAX_PENDING_COMMANDS: usize = 8;
+
+/// Lightweight, additive reject-reason counters for the UI IPC path. They
+/// observe existing fail-closed rejection points without changing acceptance,
+/// error types or queue state.
+#[derive(Debug, Default)]
+pub struct RejectCounters {
+    oversized: AtomicU64,
+    truncated: AtomicU64,
+    unknown_kind: AtomicU64,
+    replayed_seq: AtomicU64,
+    queue_full: AtomicU64,
+}
+
+/// Point-in-time snapshot of [`RejectCounters`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RejectCounts {
+    pub oversized: u64,
+    pub truncated: u64,
+    pub unknown_kind: u64,
+    pub replayed_seq: u64,
+    pub queue_full: u64,
+}
+
+impl RejectCounters {
+    fn bump(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn oversized(&self) {
+        Self::bump(&self.oversized);
+    }
+
+    fn truncated(&self) {
+        Self::bump(&self.truncated);
+    }
+
+    fn unknown_kind(&self) {
+        Self::bump(&self.unknown_kind);
+    }
+
+    fn replayed_seq(&self) {
+        Self::bump(&self.replayed_seq);
+    }
+
+    fn queue_full(&self) {
+        Self::bump(&self.queue_full);
+    }
+
+    fn record_protocol_error(&self, err: &protocol::ProtocolError) {
+        match err {
+            protocol::ProtocolError::FrameTooLarge { .. }
+            | protocol::ProtocolError::TotalLenTooLarge { .. } => self.oversized(),
+            protocol::ProtocolError::Replay { .. } => self.replayed_seq(),
+            protocol::ProtocolError::UnknownMsgType(_) => self.unknown_kind(),
+            protocol::ProtocolError::Io(_) => self.truncated(),
+            _ => {}
+        }
+    }
+
+    fn record_codec_error(&self, err: &UiCodecError) {
+        match err {
+            UiCodecError::Oversized { .. } => self.oversized(),
+            UiCodecError::Malformed("short ui envelope") => self.truncated(),
+            _ => {}
+        }
+    }
+
+    pub fn snapshot(&self) -> RejectCounts {
+        RejectCounts {
+            oversized: self.oversized.load(Ordering::Relaxed),
+            truncated: self.truncated.load(Ordering::Relaxed),
+            unknown_kind: self.unknown_kind.load(Ordering::Relaxed),
+            replayed_seq: self.replayed_seq.load(Ordering::Relaxed),
+            queue_full: self.queue_full.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiIpcError {
@@ -278,6 +356,7 @@ pub struct UiServer<R: Read, W: Write> {
     next_out_seq: u64,
     last_command_seq: u64,
     closed: bool,
+    rejects: RejectCounters,
 }
 
 impl<R: Read, W: Write> UiServer<R, W> {
@@ -306,11 +385,17 @@ impl<R: Read, W: Write> UiServer<R, W> {
             next_out_seq: 0,
             last_command_seq: 0,
             closed: false,
+            rejects: RejectCounters::default(),
         }
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// Snapshot of the additive reject-reason counters for this server.
+    pub fn reject_counts(&self) -> RejectCounts {
+        self.rejects.snapshot()
     }
 
     pub fn publisher(&self) -> &ViewModelPublisher {
@@ -349,7 +434,11 @@ impl<R: Read, W: Write> UiServer<R, W> {
         if self.closed {
             return Err(UiIpcError::Closed);
         }
-        self.publisher.publish(vm)
+        let result = self.publisher.publish(vm);
+        if matches!(result, Err(UiIpcError::Backpressure)) {
+            self.rejects.queue_full();
+        }
+        result
     }
 
     /// Build and enqueue a sanitized snapshot from core state.
@@ -362,7 +451,11 @@ impl<R: Read, W: Write> UiServer<R, W> {
         if self.closed {
             return Err(UiIpcError::Closed);
         }
-        self.publisher.publish_from_state(machine, queue, backoff)
+        let result = self.publisher.publish_from_state(machine, queue, backoff);
+        if matches!(result, Err(UiIpcError::Backpressure)) {
+            self.rejects.queue_full();
+        }
+        result
     }
 
     /// Publish one queued ViewModel update as a protocol v3 frame. Returns
@@ -494,7 +587,8 @@ impl<R: Read, W: Write> UiServer<R, W> {
         }
         let message = match protocol::read_message(&mut self.reader, &mut self.reasm) {
             Ok(message) => message,
-            Err(_) => {
+            Err(err) => {
+                self.rejects.record_protocol_error(&err);
                 self.closed = true;
                 return Err(UiIpcError::Protocol);
             }
@@ -506,6 +600,7 @@ impl<R: Read, W: Write> UiServer<R, W> {
         let (envelope_seq, kind, payload) = match parse_ui_envelope(&message.body) {
             Ok(parts) => parts,
             Err(err) => {
+                self.rejects.record_codec_error(&err);
                 self.closed = true;
                 return Err(UiIpcError::Codec(err));
             }
@@ -514,10 +609,14 @@ impl<R: Read, W: Write> UiServer<R, W> {
             self.closed = true;
             return Err(match kind {
                 UI_KIND_VIEW_MODEL | UI_KIND_COMMAND_ACK => UiIpcError::UnexpectedMessage,
-                other => UiIpcError::UnknownKind(other),
+                other => {
+                    self.rejects.unknown_kind();
+                    UiIpcError::UnknownKind(other)
+                }
             });
         }
         if envelope_seq <= self.last_command_seq {
+            self.rejects.replayed_seq();
             self.closed = true;
             return Err(UiIpcError::Replay);
         }
@@ -526,6 +625,7 @@ impl<R: Read, W: Write> UiServer<R, W> {
             return Err(UiIpcError::RequestIdMismatch);
         }
         if payload.len() > MAX_UI_COMMAND_BYTES {
+            self.rejects.oversized();
             let _ = self.write_error(message.request_id, E_FRAME_TOO_LARGE);
             self.closed = true;
             return Err(UiIpcError::Codec(UiCodecError::Oversized {
@@ -550,6 +650,7 @@ impl<R: Read, W: Write> UiServer<R, W> {
                 })
             }
             Err(UiIpcError::Backpressure) => {
+                self.rejects.queue_full();
                 let _ = self.write_error(message.request_id, E_QUEUE_FULL);
                 Ok(UiServerEvent::CommandRejected {
                     request_id: message.request_id,
@@ -1186,6 +1287,220 @@ mod tests {
             assert_eq!(server.handler().pending(), 0);
         }
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn reject_counters_increment_for_malformed_and_replayed_inputs() {
+        let command = command_payload(&UiCommand::SendMessage {
+            text: "counters".to_string(),
+        });
+
+        // Oversized UI payload (still within protocol v3 SYNC_BATCH limits).
+        let big = vec![b'A'; MAX_UI_COMMAND_BYTES + 1];
+        let frame = encode_command_frame(&mut SendSeq::new(), 1, 1, UI_KIND_COMMAND, &big);
+        let mut server = UiServer::new(frame.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.reject_counts(), RejectCounts::default());
+        assert!(matches!(
+            server.poll_command(),
+            Err(UiIpcError::Codec(UiCodecError::Oversized { .. }))
+        ));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                oversized: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Oversized protocol frame rejected before allocation.
+        let raw = (protocol::MAX_FRAME_PAYLOAD as u32 + 1)
+            .to_be_bytes()
+            .to_vec();
+        let mut server = UiServer::new(raw.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                oversized: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Peer disconnect mid-frame is a truncated frame.
+        let mut short = 40u32.to_be_bytes().to_vec();
+        short.extend_from_slice(&[0u8; protocol::HEADER_LEN]);
+        let mut server = UiServer::new(short.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                truncated: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Unknown UI envelope kind.
+        let frame = encode_command_frame(&mut SendSeq::new(), 2, 1, 0x7777, b"{}");
+        let mut server = UiServer::new(frame.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.poll_command(), Err(UiIpcError::UnknownKind(0x7777)));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                unknown_kind: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Unknown protocol message type.
+        let header = protocol::FrameHeader {
+            version: protocol::PROTOCOL_VERSION,
+            msg_type: 0x7f,
+            flags: protocol::FLAG_FIN,
+            request_id: 6,
+            seq: 0,
+            total_len: 0,
+            session_seq: 1,
+        }
+        .encode();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(protocol::HEADER_LEN as u32).to_be_bytes());
+        raw.extend_from_slice(&header);
+        let mut server = UiServer::new(raw.as_slice(), Vec::<u8>::new());
+        assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                unknown_kind: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Replayed UI envelope sequence.
+        let mut input = Vec::new();
+        let mut send = SendSeq::new();
+        input.extend_from_slice(&encode_command_frame(
+            &mut send,
+            1,
+            9,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        input.extend_from_slice(&encode_command_frame(
+            &mut send,
+            2,
+            9,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        let mut output = Vec::new();
+        let mut server = UiServer::new(input.as_slice(), &mut output);
+        assert_eq!(
+            server.poll_command().unwrap(),
+            UiServerEvent::CommandAccepted { request_id: 1 }
+        );
+        assert_eq!(server.reject_counts(), RejectCounts::default());
+        assert_eq!(server.poll_command(), Err(UiIpcError::Replay));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                replayed_seq: 1,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Replayed protocol v3 session_seq (fresh sender reuses session_seq 1).
+        let mut input = Vec::new();
+        input.extend_from_slice(&encode_command_frame(
+            &mut SendSeq::new(),
+            1,
+            1,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        input.extend_from_slice(&encode_command_frame(
+            &mut SendSeq::new(),
+            2,
+            2,
+            UI_KIND_COMMAND,
+            &command,
+        ));
+        let mut output = Vec::new();
+        let mut server = UiServer::new(input.as_slice(), &mut output);
+        assert_eq!(
+            server.poll_command().unwrap(),
+            UiServerEvent::CommandAccepted { request_id: 1 }
+        );
+        assert_eq!(server.poll_command(), Err(UiIpcError::Protocol));
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                replayed_seq: 1,
+                ..RejectCounts::default()
+            }
+        );
+    }
+
+    #[test]
+    fn reject_counters_increment_for_queue_full_backpressure() {
+        let command = command_payload(&UiCommand::SendMessage {
+            text: "burst".to_string(),
+        });
+        let mut input = Vec::new();
+        let mut send = SendSeq::new();
+        for request_id in 1..=4u32 {
+            input.extend_from_slice(&encode_command_frame(
+                &mut send,
+                request_id,
+                u64::from(request_id),
+                UI_KIND_COMMAND,
+                &command,
+            ));
+        }
+        let mut output = Vec::new();
+        let mut server = UiServer::with_capabilities(input.as_slice(), &mut output, 1, 1);
+        assert_eq!(
+            server.poll_command().unwrap(),
+            UiServerEvent::CommandAccepted { request_id: 1 }
+        );
+        assert_eq!(server.reject_counts(), RejectCounts::default());
+        for request_id in 2..=4u32 {
+            assert_eq!(
+                server.poll_command().unwrap(),
+                UiServerEvent::CommandRejected {
+                    request_id,
+                    code: E_QUEUE_FULL
+                }
+            );
+        }
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                queue_full: 3,
+                ..RejectCounts::default()
+            }
+        );
+
+        // Publisher saturation counts the same queue_full reject reason.
+        let mut server =
+            UiServer::with_capabilities(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new(), 1, 1);
+        server
+            .publish(ViewModel::new(indigo_view_model::Status::Online))
+            .unwrap();
+        assert_eq!(
+            server.publish(ViewModel::new(indigo_view_model::Status::Online)),
+            Err(UiIpcError::Backpressure)
+        );
+        assert_eq!(
+            server.publish_snapshot(None, None, None),
+            Err(UiIpcError::Backpressure)
+        );
+        assert_eq!(
+            server.reject_counts(),
+            RejectCounts {
+                queue_full: 2,
+                ..RejectCounts::default()
+            }
+        );
     }
 
     #[test]
