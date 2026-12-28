@@ -107,43 +107,38 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
   exists but `session-epoch` is missing, loading fails closed with
   `E_STORE_CORRUPT` (`session_epoch_missing`). A consistent whole-volume
   rollback of `/data` remains outside this in-app check.
-- Stage progression is held at **host-side Stage 3**: jittered sync backoff,
-  encrypted capped outbound queue, stable transaction ids with retry
-  classification and privacy defaults in `indigo-core`. The live UI IPC path
-  is implemented and **exercised as two separate processes in the AArch64
-  QEMU emulator**: `indigo-core` has a bounded `ViewModel` publisher and typed
-  command handler (`indigo_core::ui_ipc`), and `indigo-ui` has the matching
-  client, state-update merge and command emitter (`indigo_ui::ipc`). The
-  two-process emulator journey (`cargo xtask live-ipc-e2e`, phases L1..L5)
-  proves ViewModel delivery/rendering, a typed `SendMessage`/ACK round-trip
-  and fail-closed rejection of an oversized frame from a distinct
-  `indigo-ui` PID. This remains **emulator-only**: the minimal framebuffer
-  view's Gate 3C fixture evidence still uses deterministic fixture view
-  models; Stage 3 device execution, full handset sign-off and hardware
-  validation remain open/unverified.
+- Stage progression is held at **host-side Stage 3**: host-side hardening
+  (jittered sync backoff, encrypted capped outbound queue, stable transaction
+  ids with retry classification, privacy defaults in `indigo-core`, bounded
+  `ViewModel` publisher and typed command handler in `indigo_core::ui_ipc`,
+  and matching client/state-update merge/command emitter in `indigo_ui::ipc`)
+  and the two-process live UI IPC journey (`cargo xtask live-ipc-e2e`,
+  L1..L5, two separate processes in the AArch64 QEMU emulator) are complete
+  in QEMU. See [`Verified Baseline vs. Open Gates`](#verified-baseline-vs-open-gates)
+  for open device/handset gates.
 
 ### Verified Baseline vs. Open Gates
 
-- Verified baseline: suites **indigo-core 116, indigo-net 40, indigo-ui 33,
-  indigo-view-model 5, xtask 12** (0 failed); `Cargo.lock` has 286 packages
-  and builds use `--locked` (the UI IPC client reuses the existing pinned
-  `zeroize` crate; no new package was added).
-- Verification is still **QEMU AArch64 only** so far; there is no device
-  execution.
-- **Open gates (not closed):** **3C layout/input verified on emulator**
-  (minimal `indigo-ui` fixture-driven view; the live UI IPC client/server path
-  is also exercised as two separate processes in the AArch64 QEMU emulator
-  journey `cargo xtask live-ipc-e2e`, L1..L5; 3C fixture evidence in
-  [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md));
-  **full 3C (handset touch/display/frame budget) pending**, **3D handset
-  pending**, Stage 3 device execution, and the Fogona (Moto G Play 2024) and
-  Moto G Pure handset gates. Handset verification is requested in
+- **Verified baseline (host):** suites **indigo-core 116, indigo-net 40,
+  indigo-ui 33, indigo-view-model 5, xtask 12** (0 failed); `Cargo.lock` has
+  286 packages and builds use `--locked` (the UI IPC client reuses the
+  existing pinned `zeroize` crate; no new package was added).
+- **Verified baseline (emulator, QEMU AArch64 only):** `cargo xtask
+  stage3-e2e` (P1..P7), `cargo xtask live-ipc-e2e` (L1..L5, two separate
+  processes), and the minimal Gate 3C fixture layout/input checks
+  (`indigo-ui` fixture-driven view; **3C layout/input verified on emulator**)
+  in [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md)
+  pass on the emulator. Verification is still **QEMU AArch64 only** so far;
+  there is no device execution.
+- **Open gates (not closed):** **full 3C (handset touch/display/frame budget)
+  pending**, **3D handset pending**, Stage 3 device execution, Wi-Fi/WPA3,
+  radio, battery, USB Diagnostics, hardware entropy/secure boot, and the
+  Fogona (Moto G Play 2024) and Moto G Pure handset gates. Still
+  **emulator-only / unverified on hardware:** the live UI IPC two-process
+  journey, the Stage 3 E2E journey, and all framebuffer/touch/frame budget
+  behavior; no hardware validation is claimed. Handset verification is
+  requested in
   [#6](https://github.com/Sami-Gor/indigo/issues/6).
-- **Still emulator-only / unverified on hardware:** the live UI IPC
-  two-process journey, the Stage 3 E2E journey, all framebuffer/touch/frame
-  budget behavior, Wi-Fi/WPA3, radio, battery, USB Diagnostics, hardware
-  entropy/secure boot and the Fogona/Moto G Pure handset gates. No hardware
-  validation is claimed.
 
 ### Licensing & Hygiene in Place
 
@@ -188,40 +183,30 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
     and `next_batch` survive reboot.
   - **Closeout:** AC1–AC8 met; suites **indigo-core 104, indigo-net 40**;
     saved guest-log secret scans and `/data` plaintext scans report 0 hits.
-- **Stage 3 — merged, host-side + emulator-exercised (device execution still open):**
+- **Stage 3 — merged, host-side + emulator-exercised:**
   jittered sync backoff, encrypted capped outbound queue, stable transaction
-  ids with retry classification and privacy defaults in `indigo-core`;
-  host-side only, not yet run on a device. Landed a minimal `indigo-ui`
-  framebuffer view for Gate 3C **layout/input verified on emulator**
-  (3C-01..05, fixture view models, host-rendered frame hashes matched,
-  screenshots in `output/stage3-3c/`) and implemented the live protocol v3 UI
-  IPC path (core ViewModel publisher + typed command handler; UI client +
-  state update + command emitter). The live path is now **exercised as two
-  separate processes in the AArch64 QEMU emulator**: `cargo xtask live-ipc-e2e`
-  boots the `stage3-live-apps/` manifest image and asserts L1 core start +
-  initial ViewModel, L2 distinct-PID `indigo-ui` receives/renders it, L3 typed
-  `SendMessage` + ACK, L4 oversized frame rejected fail-closed by core, and
-  L5 clean exits/no leaked content; it is run in
-  `.github/workflows/stage3-e2e.yml` alongside the Stage 3 E2E journey.
-  **Full 3C (handset touch/display/frame budget) pending. 3D: handset
-  pending. Not closed.** The Stage 3 E2E journey (`cargo xtask stage3-e2e`, P1..P7:
+  ids with retry classification and privacy defaults in `indigo-core`. Landed
+  a minimal `indigo-ui` framebuffer view for Gate 3C **layout/input verified
+  on emulator** (3C-01..05, fixture view models, host-rendered frame hashes
+  matched, screenshots in `output/stage3-3c/`) and implemented the live
+  protocol v3 UI IPC path (core ViewModel publisher + typed command handler;
+  UI client + state update + command emitter). The live path is now
+  **exercised as two separate processes in the AArch64 QEMU emulator**:
+  `cargo xtask live-ipc-e2e` boots the `stage3-live-apps/` manifest image and
+  asserts L1 core start + initial ViewModel, L2 distinct-PID `indigo-ui`
+  receives/renders it, L3 typed `SendMessage` + ACK, L4 oversized frame
+  rejected fail-closed by core, and L5 clean exits/no leaked content; it is
+  run in `.github/workflows/stage3-e2e.yml` alongside the Stage 3 E2E
+  journey. The Stage 3 E2E journey (`cargo xtask stage3-e2e`, P1..P7:
   first boot -> session create -> TLS 1.3 message round-trip -> lock/unlock
   -> reboot/resume -> stanza persistence -> clean shutdown) is **PASS
   (emulator journey)** with evidence in `output/stage3-e2e.json` /
   `output/stage3-e2e.md` and screenshots in `output/stage3-e2e/`; it is
-  enforced by `.github/workflows/stage3-e2e.yml`. Full 3C/3D remain open and
-  the handset-only checks stay pending in `tools/e2e/hil.md` +
-  `tools/run_stage3_hil.py` (SKIPs cleanly without a device).
+  enforced by `.github/workflows/stage3-e2e.yml`. Handset-only checks live in
+  `tools/e2e/hil.md` + `tools/run_stage3_hil.py` (SKIPs cleanly without a
+  device).
 
-All verification is QEMU AArch64 only so far; the live UI IPC path is
-exercised as two separate processes in the AArch64 QEMU emulator journey and
-otherwise host-tested, but has **no hardware/device run**. Stage 3 device
-execution remains open. **3C: layout/input verified on emulator (indigo-ui
-minimal fixture-driven view; live UI IPC exercised as a two-process emulator
-journey); full 3C (handset touch/display/frame budget) pending. 3D: handset
-pending. Not closed.** The Fogona (Moto G Play 2024) and Moto G Pure handset gates remain
-**OPEN** — handset verification is requested in
-[#6](https://github.com/Sami-Gor/indigo/issues/6).
+Open device/handset gates: see [`Verified Baseline vs. Open Gates`](#verified-baseline-vs-open-gates) and [#6](https://github.com/Sami-Gor/indigo/issues/6).
 
 ## Toolchain
 
