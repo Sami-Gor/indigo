@@ -53,7 +53,7 @@ cp4-proof = []
 # release builds).
 test-homeserver = []
 # Stage 3 E2E QEMU-only journey (minimal framebuffer UI + core + IPC net).
-# Off by default; enabled only by tools/run_stage3_e2e.py and the Stage 3
+# Off by default; enabled only by cargo xtask stage3-e2e and the Stage 3
 # E2E CI job; never enabled in release builds.
 e2e-proof = ["dep:indigo-ui"]
 # Test-only: live-IPC proof server for the two-process AArch64 QEMU journey

@@ -27,6 +27,11 @@ pub(crate) const IMAGE_ARTIFACTS: [&str; 3] = ["initfs.cpio", "qemu64.json", "qe
 
 const PROVENANCE_USAGE: &str = "usage: cargo xtask provenance <write|verify|check> --kind <stage3-e2e|stage3-live-ipc> [--repo DIR] --violet DIR --image DIR [--state DIR]";
 
+pub(crate) fn help_requested(args: &[String]) -> bool {
+    args.first().map(|s| s.as_str()) == Some("help")
+        || args.iter().any(|a| a == "--help" || a == "-h")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProvenanceError(String);
 
@@ -443,6 +448,10 @@ fn usage_exit(msg: &str) -> ! {
 }
 
 pub(crate) fn provenance_cli(args: &[String]) {
+    if help_requested(args) {
+        println!("{PROVENANCE_USAGE}");
+        return;
+    }
     let Some((command, rest)) = args.split_first() else {
         usage_exit("missing provenance subcommand");
     };

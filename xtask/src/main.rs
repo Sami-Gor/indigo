@@ -1,8 +1,9 @@
 //! Repository task runner: `cargo xtask build|package <stage>`,
 //! `cargo xtask <probe|stage1|stage2-cp1..cp4> [image-dir]` (QEMU guest
 //! runners, legacy alias `cargo xtask run <kind> [image-dir]`),
-//! `cargo xtask provenance write|verify ...` and
-//! `cargo xtask homeserver start|stop|prepare|make-certs|tls-proxy|register|
+//! `cargo xtask stage3-e2e`, `cargo xtask live-ipc-e2e`,
+//! `cargo xtask check-core-offline`, `cargo xtask provenance write|verify ...`
+//! and `cargo xtask homeserver start|stop|prepare|make-certs|tls-proxy|register|
 //! check|probe|test-config|cp3-protocol|cp4-verify ...`.
 //!
 //! `build` reproduces scripts/build-*-aarch64.sh and the retired Stage 3
@@ -20,10 +21,14 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
 mod check;
+mod check_core_offline;
 mod cp3;
 mod cp4;
+mod e2e;
 mod fsutil;
 mod homeserver;
+mod live_ipc_e2e;
+mod live_ipc_scripts;
 mod package;
 mod pidfile;
 mod prepare;
@@ -31,6 +36,8 @@ mod probe;
 mod provenance;
 mod register;
 mod runner;
+mod stage3_e2e;
+mod stage3_e2e_scripts;
 mod stage_scripts;
 mod start;
 mod testconfig;
@@ -39,7 +46,7 @@ mod tlsproxy;
 
 const TARGET: &str = "aarch64-unknown-linux-musl";
 
-const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4|stage3-e2e|stage3-live-ipc>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4|stage3-e2e|stage3-live-ipc>\n       cargo xtask <probe|stage1|stage2-cp1|stage2-cp2|stage2-cp3|stage2-cp4> [image-dir]\n       cargo xtask run <probe|stage1|cp1|cp2|cp3|cp4> [image-dir]\n       cargo xtask provenance write|verify --kind <stage3-e2e|stage3-live-ipc> [--repo DIR] --violet DIR --image DIR [--state DIR]\n       cargo xtask homeserver start [options]\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver prepare|make-certs|tls-proxy|register|check|probe|test-config|cp3-protocol|cp4-verify ...";
+const USAGE: &str = "usage: cargo xtask build <probe|stage1|cp1|cp2|cp3|cp4|stage3-e2e|stage3-live-ipc>\n       cargo xtask package <probe|stage1|cp2|cp3|cp4|stage3-e2e|stage3-live-ipc>\n       cargo xtask <probe|stage1|stage2-cp1|stage2-cp2|stage2-cp3|stage2-cp4> [image-dir]\n       cargo xtask run <probe|stage1|cp1|cp2|cp3|cp4> [image-dir]\n       cargo xtask stage3-e2e [options]\n       cargo xtask live-ipc-e2e [options]\n       cargo xtask check-core-offline\n       cargo xtask provenance write|verify --kind <stage3-e2e|stage3-live-ipc> [--repo DIR] --violet DIR --image DIR [--state DIR]\n       cargo xtask homeserver start [options]\n       cargo xtask homeserver stop [--state-dir DIR] [--purge]\n       cargo xtask homeserver prepare|make-certs|tls-proxy|register|check|probe|test-config|cp3-protocol|cp4-verify ...";
 
 /// Per-stage differences between the build-*-aarch64.sh scripts and the
 /// Stage 3 E2E / live-IPC xtask builds.
@@ -377,6 +384,24 @@ fn main() {
     }
     match args.as_slice() {
         [cmd, stage] if cmd == "package" => package::package(stage),
+        [cmd, rest @ ..] if cmd == "stage3-e2e" => {
+            let code = stage3_e2e::run_cli(rest);
+            if code != 0 {
+                exit(code);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "live-ipc-e2e" => {
+            let code = live_ipc_e2e::run_cli(rest);
+            if code != 0 {
+                exit(code);
+            }
+        }
+        [cmd, rest @ ..] if cmd == "check-core-offline" => {
+            let code = check_core_offline::check_cli(rest);
+            if code != 0 {
+                exit(code);
+            }
+        }
         [cmd, rest @ ..] if cmd == "provenance" => provenance::provenance_cli(rest),
         [cmd, sub, rest @ ..] if cmd == "homeserver" && sub == "stop" => {
             homeserver::homeserver_stop(rest)

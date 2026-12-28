@@ -3,9 +3,9 @@ name: Stage 3 E2E
 # End-to-end emulator journey enforced on push / pull request:
 #   build the pinned VioletOS AArch64 QEMU image + Stage 3 E2E Indigo apps,
 #   start the local throwaway TLS 1.3 test homeserver (Synapse in Docker),
-#   run tools/run_stage3_e2e.py --headless (P1..P7), then build/package the
+#   run cargo xtask stage3-e2e --headless (P1..P7), then build/package the
 #   live-IPC image (stage3-live-apps manifests, indigo-ui as its own process)
-#   and run tools/run_live_ipc_e2e.py --headless (L1..L5); upload the JSON,
+#   and run cargo xtask live-ipc-e2e --headless (L1..L5); upload the JSON,
 #   markdown, screenshots and guest logs as evidence.
 #
 # Scope: emulator journey only. Full Gate 3C (handset touch/display/frame
@@ -141,7 +141,7 @@ jobs:
 
       - name: Run Stage 3 E2E journey (headless emulator)
         run: |
-          python3 tools/run_stage3_e2e.py \
+          cargo xtask stage3-e2e \
             --image "$RUNNER_TEMP/violetos/build/sel4/qemu-aarch64" \
             --headless --no-build \
             --state-dir build/tmp/test-homeserver \
@@ -162,7 +162,7 @@ jobs:
 
       - name: Run live-IPC two-process journey (headless emulator)
         run: |
-          python3 tools/run_live_ipc_e2e.py \
+          cargo xtask live-ipc-e2e \
             --image "$RUNNER_TEMP/violetos/build/sel4/qemu-aarch64" \
             --headless --no-build \
             --json live-ipc-e2e.json \

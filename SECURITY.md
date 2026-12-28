@@ -145,7 +145,7 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   capability tests are host-tested. They are now also exercised end-to-end as
   **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, with
   distinct runtime PIDs) in the AArch64 QEMU emulator journey
-  `tools/run_live_ipc_e2e.py` (phases L1..L5, run by
+  `cargo xtask live-ipc-e2e` (phases L1..L5, run by
   `.github/workflows/stage3-e2e.yml`). The journey asserts serial-log markers
   for core start/listening, peer identity acceptance, initial ViewModel
   publication, separate-process UI receipt/rendering, typed `SendMessage` +
