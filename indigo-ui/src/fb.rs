@@ -19,6 +19,15 @@ use crate::render::{Frame, BAND_ROWS, HEIGHT, WIDTH};
 /// VioletOS BGRA8888 surface format reported by `SCREEN_IOC_INFO`.
 pub const FORMAT_BGRA8888: u32 = 1;
 
+/// Minimum framebuffer width accepted by the UI surface validation. Matches
+/// the current 720x1600 target display (VioletOS QEMU fixture/handset
+/// scanout); lower these when smaller panels are supported.
+pub const MIN_FRAMEBUFFER_WIDTH: u32 = 720;
+/// Minimum framebuffer height accepted by the UI surface validation. Matches
+/// the current 720x1600 target display (VioletOS QEMU fixture/handset
+/// scanout); lower these when smaller panels are supported.
+pub const MIN_FRAMEBUFFER_HEIGHT: u32 = 1600;
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -249,7 +258,7 @@ fn validate_surface_info(info: &SurfaceInfo) -> std::io::Result<()> {
     if info.format != FORMAT_BGRA8888 {
         return Err(invalid("unsupported VioletOS surface format"));
     }
-    if info.width < WIDTH || info.height < HEIGHT {
+    if info.width < MIN_FRAMEBUFFER_WIDTH || info.height < MIN_FRAMEBUFFER_HEIGHT {
         return Err(invalid("unexpected VioletOS surface geometry"));
     }
     if info.stride_bytes == 0 || !info.stride_bytes.is_multiple_of(4) {
@@ -393,6 +402,38 @@ mod tests {
         let mut bad = valid;
         bad.width = WIDTH - 1;
         assert!(validate_surface_info(&bad).is_err());
+    }
+
+    #[test]
+    fn surface_validation_uses_named_minimum_framebuffer_constants() {
+        assert_eq!(MIN_FRAMEBUFFER_WIDTH, 720);
+        assert_eq!(MIN_FRAMEBUFFER_HEIGHT, 1600);
+        assert_eq!(
+            (WIDTH, HEIGHT),
+            (MIN_FRAMEBUFFER_WIDTH, MIN_FRAMEBUFFER_HEIGHT)
+        );
+
+        let mut info = valid_info();
+        assert!(validate_surface_info(&info).is_ok());
+
+        info.width = MIN_FRAMEBUFFER_WIDTH - 1;
+        assert!(validate_surface_info(&info).is_err());
+        info = valid_info();
+        info.height = MIN_FRAMEBUFFER_HEIGHT - 1;
+        assert!(validate_surface_info(&info).is_err());
+
+        // Larger panels than the minimum are accepted when geometry is valid.
+        let width = MIN_FRAMEBUFFER_WIDTH + 8;
+        let height = MIN_FRAMEBUFFER_HEIGHT + 16;
+        let larger = SurfaceInfo {
+            width,
+            height,
+            stride_bytes: width * 4,
+            format: FORMAT_BGRA8888,
+            buffers: 2,
+            buffer_bytes: width * height * 4,
+        };
+        assert!(validate_surface_info(&larger).is_ok());
     }
 
     #[test]
