@@ -97,6 +97,9 @@ pub const CRYPTO_ANCHOR_FILE_NAME: &str = "crypto-epoch";
 pub const CRYPTO_DB_FILE_NAME: &str = "matrix-sdk-crypto.sqlite3";
 pub const SESSION_EPOCH_MANIFEST_FILE_NAME: &str = "session-epoch.manifest";
 
+/// Shared bounds for the filesystem reporting/plaintext scans.
+const MAX_SCAN_ENTRIES: usize = 4096;
+const MAX_SCAN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const SESSION_RECORD_VERSION: u8 = 2;
 const EPOCH_MANIFEST_MAGIC: &[u8; 8] = b"ISEM2\0\0\0";
 const EPOCH_MANIFEST_VERSION: u8 = 2;
@@ -558,6 +561,15 @@ impl Session {
         self.access_token.as_str()
     }
 
+    /// Fail closed unless this restored session is bound to `expected`
+    /// (the current test-config homeserver hostname).
+    pub fn verify_homeserver(&self, expected: &str) -> Result<(), StoreError> {
+        if self.homeserver != expected {
+            return Err(StoreError::Corrupt("session_homeserver_mismatch"));
+        }
+        Ok(())
+    }
+
     pub fn wipe_token(&mut self) -> bool {
         self.access_token.wipe_and_check()
     }
@@ -966,7 +978,7 @@ pub fn list_file_digests(root: &Path) -> Result<Vec<FileDigest>, StoreError> {
         for ent in rd {
             let ent = ent.map_err(|_| StoreError::Io("list_entry"))?;
             visited += 1;
-            if visited > 4096 {
+            if visited > MAX_SCAN_ENTRIES {
                 return Err(StoreError::Corrupt("list_too_many"));
             }
             let name = ent.file_name().to_string_lossy().to_string();
@@ -993,7 +1005,7 @@ pub fn list_file_digests(root: &Path) -> Result<Vec<FileDigest>, StoreError> {
                         break;
                     }
                     size += n as u64;
-                    if size > 64 * 1024 * 1024 {
+                    if size > MAX_SCAN_FILE_BYTES {
                         return Err(StoreError::Corrupt("list_file_too_large"));
                     }
                     h.update(&buf[..n]);
@@ -1025,6 +1037,7 @@ pub fn scan_files_for_needles(
     let mut files = 0usize;
     let mut bytes = 0u64;
     let mut hits = 0usize;
+    let mut visited = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
@@ -1034,6 +1047,10 @@ pub fn scan_files_for_needles(
         };
         for ent in rd {
             let ent = ent.map_err(|_| StoreError::Io("scan_entry"))?;
+            visited += 1;
+            if visited > MAX_SCAN_ENTRIES {
+                return Err(StoreError::Corrupt("scan_too_many"));
+            }
             let path = ent.path();
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
@@ -1042,8 +1059,18 @@ pub fn scan_files_for_needles(
             if meta.file_type().is_dir() {
                 stack.push(path);
             } else if meta.file_type().is_file() {
+                if meta.len() > MAX_SCAN_FILE_BYTES {
+                    return Err(StoreError::Corrupt("scan_file_too_large"));
+                }
                 files += 1;
-                let data = fs::read(&path).map_err(|_| StoreError::Io("scan_read"))?;
+                let f = File::open(&path).map_err(|_| StoreError::Io("scan_read"))?;
+                let mut data = Vec::new();
+                f.take(MAX_SCAN_FILE_BYTES.saturating_add(1))
+                    .read_to_end(&mut data)
+                    .map_err(|_| StoreError::Io("scan_read"))?;
+                if data.len() as u64 > MAX_SCAN_FILE_BYTES {
+                    return Err(StoreError::Corrupt("scan_file_too_large"));
+                }
                 bytes += data.len() as u64;
                 for needle in needles {
                     if needle.is_empty() {
@@ -2885,5 +2912,43 @@ mod tests {
         ] {
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn session_homeserver_binding_rejects_mismatch() {
+        let session = Session::new(
+            CP2_USER_ID,
+            CP2_DEVICE_ID,
+            "indigo-hs.invalid",
+            &token(),
+            "b".repeat(64),
+        )
+        .unwrap();
+        assert!(session.verify_homeserver("indigo-hs.invalid").is_ok());
+        let err = session.verify_homeserver("other-hs.invalid").unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "session_homeserver_mismatch");
+    }
+
+    #[test]
+    fn scan_files_for_needles_enforces_entry_and_file_size_caps() {
+        let root = temp_root("scan-file-cap");
+        let big = root.join("big.bin");
+        let f = File::create(&big).unwrap();
+        f.set_len(MAX_SCAN_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let err = scan_files_for_needles(&root, &[b"needle"]).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "scan_file_too_large");
+        let _ = fs::remove_dir_all(&root);
+
+        let many_root = temp_root("scan-entry-cap");
+        for i in 0..=MAX_SCAN_ENTRIES {
+            File::create(many_root.join(format!("f{i:05}"))).unwrap();
+        }
+        let err = scan_files_for_needles(&many_root, &[b"needle"]).unwrap_err();
+        assert_eq!(err.code(), "E_STORE_CORRUPT");
+        assert_eq!(err.reason(), "scan_too_many");
+        let _ = fs::remove_dir_all(&many_root);
     }
 }

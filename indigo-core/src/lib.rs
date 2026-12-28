@@ -25,6 +25,7 @@ pub mod sas;
 pub mod secret;
 pub mod store;
 pub mod sync;
+pub mod transcript;
 pub mod trust;
 pub mod ui_ipc;
 pub mod view;

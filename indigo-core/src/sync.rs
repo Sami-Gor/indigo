@@ -19,8 +19,37 @@ use ruma::serde::Raw;
 use ruma::{OneTimeKeyAlgorithm, OwnedRoomId, OwnedUserId, UInt};
 use zeroize::Zeroize;
 
-/// Maximum `next_batch` token length (matches protocol `MAX_NEXT_POS`).
+/// Maximum raw `next_batch` token length (matches protocol `MAX_NEXT_POS`).
 pub const MAX_NEXT_BATCH_LEN: usize = 1024;
+/// Minimal timeline filter used by the Stage 3 E2E `/sync` requests.
+pub const STAGE3_SYNC_FILTER_JSON: &str = r#"{"room":{"timeline":{"limit":8}}}"#;
+const SYNC_PATH: &str = "/_matrix/client/v3/sync";
+const MAX_PATH: usize = crate::protocol::MAX_PATH;
+
+const fn is_unreserved_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')
+}
+
+const fn encoded_query_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut n = 0;
+    while i < bytes.len() {
+        n += if is_unreserved_byte(bytes[i]) { 1 } else { 3 };
+        i += 1;
+    }
+    n
+}
+
+/// Longest pre-`since` prefix of the filtered `/sync` path:
+/// `SYNC_PATH?timeout=0&since=<encoded>&filter=<encoded stage3 filter>`.
+const LONGEST_SYNC_SINCE_PREFIX_LEN: usize = SYNC_PATH.len()
+    + "?timeout=0&since=".len()
+    + "&filter=".len()
+    + encoded_query_len(STAGE3_SYNC_FILTER_JSON);
+/// Maximum percent-encoded `next_batch` length that keeps every client
+/// `/sync?timeout=0&since=...&filter=...` request path within `MAX_PATH`.
+const MAX_NEXT_BATCH_ENCODED_LEN: usize = MAX_PATH - LONGEST_SYNC_SINCE_PREFIX_LEN;
 /// Maximum to-device events processed from one sync response.
 pub const MAX_TO_DEVICE_EVENTS: usize = 100;
 /// Maximum device-list user ids per list (changed / left).
@@ -45,6 +74,7 @@ pub enum SyncError {
     TooManyTimelineEvents,
     BadToDeviceEvent,
     BadEncryptedEvent,
+    PathTooLong,
 }
 
 impl fmt::Display for SyncError {
@@ -60,6 +90,7 @@ impl fmt::Display for SyncError {
             SyncError::TooManyTimelineEvents => "too many timeline events",
             SyncError::BadToDeviceEvent => "malformed to-device event",
             SyncError::BadEncryptedEvent => "malformed encrypted timeline event",
+            SyncError::PathTooLong => "sync request path too long",
         };
         f.write_str(s)
     }
@@ -105,7 +136,53 @@ impl fmt::Debug for ParsedSync {
 fn valid_next_batch(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_NEXT_BATCH_LEN
+        && encoded_query_len(s) <= MAX_NEXT_BATCH_ENCODED_LEN
         && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Percent-encode one query value for a `/sync` request path (unreserved
+/// bytes kept, every other byte as `%XX`).
+pub fn url_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if is_unreserved_byte(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Build `/sync?timeout=0&since=<encoded>` for an accepted `next_batch` token,
+/// failing closed on an invalid/oversized token or a path over `MAX_PATH`.
+pub fn sync_path_since(since: &str) -> Result<String, SyncError> {
+    if !valid_next_batch(since) {
+        return Err(SyncError::BadNextBatch);
+    }
+    let path = format!("{SYNC_PATH}?timeout=0&since={}", url_encode_query(since));
+    if path.len() > MAX_PATH {
+        return Err(SyncError::PathTooLong);
+    }
+    Ok(path)
+}
+
+/// Build the filtered `/sync?timeout=0&since=<encoded>&filter=<encoded>` path
+/// for an accepted `next_batch` token, failing closed on an invalid/oversized
+/// token or a path over `MAX_PATH`.
+pub fn sync_path_since_filtered(since: &str, filter_json: &str) -> Result<String, SyncError> {
+    if !valid_next_batch(since) {
+        return Err(SyncError::BadNextBatch);
+    }
+    let path = format!(
+        "{SYNC_PATH}?timeout=0&since={}&filter={}",
+        url_encode_query(since),
+        url_encode_query(filter_json)
+    );
+    if path.len() > MAX_PATH {
+        return Err(SyncError::PathTooLong);
+    }
+    Ok(path)
 }
 
 fn parse_otk_algorithm(s: &str) -> Option<OneTimeKeyAlgorithm> {
@@ -313,5 +390,50 @@ mod tests {
         rooms.push_str("}}}");
         let mut rooms = rooms.into_bytes();
         assert_eq!(parse_sync_response(&mut rooms).unwrap_err(), SyncError::TooManyRooms);
+    }
+
+    #[test]
+    fn next_batch_bound_keeps_encoded_sync_paths_within_max_path() {
+        let filter = STAGE3_SYNC_FILTER_JSON;
+        let max_token = "a".repeat(MAX_NEXT_BATCH_ENCODED_LEN);
+        let mut body = format!("{{\"next_batch\":\"{max_token}\"}}").into_bytes();
+        let parsed = parse_sync_response(&mut body).unwrap();
+        let filtered = sync_path_since_filtered(&parsed.next_batch, filter).unwrap();
+        assert_eq!(filtered.len(), MAX_PATH);
+        assert!(sync_path_since(&parsed.next_batch).unwrap().len() <= MAX_PATH);
+
+        // A token that needs percent-encoding consumes three path bytes each.
+        let heavy_ok = "!".repeat(MAX_NEXT_BATCH_ENCODED_LEN / 3);
+        let mut body = format!("{{\"next_batch\":\"{heavy_ok}\"}}").into_bytes();
+        let parsed = parse_sync_response(&mut body).unwrap();
+        assert!(
+            sync_path_since_filtered(&parsed.next_batch, filter)
+                .unwrap()
+                .len()
+                <= MAX_PATH
+        );
+        let heavy_too_long = "!".repeat(MAX_NEXT_BATCH_ENCODED_LEN / 3 + 1);
+        let mut body = format!("{{\"next_batch\":\"{heavy_too_long}\"}}").into_bytes();
+        assert_eq!(
+            parse_sync_response(&mut body).unwrap_err(),
+            SyncError::BadNextBatch
+        );
+
+        // One byte over the encoded budget fails closed at parse time and in
+        // both path builders.
+        let too_long = "a".repeat(MAX_NEXT_BATCH_ENCODED_LEN + 1);
+        let mut body = format!("{{\"next_batch\":\"{too_long}\"}}").into_bytes();
+        assert_eq!(
+            parse_sync_response(&mut body).unwrap_err(),
+            SyncError::BadNextBatch
+        );
+        assert_eq!(
+            sync_path_since(&too_long).unwrap_err(),
+            SyncError::BadNextBatch
+        );
+        assert_eq!(
+            sync_path_since_filtered(&too_long, filter).unwrap_err(),
+            SyncError::BadNextBatch
+        );
     }
 }

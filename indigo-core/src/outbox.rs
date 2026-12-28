@@ -306,9 +306,18 @@ impl OutboundQueue {
                     continue;
                 }
                 if let Some(stem) = name.strip_suffix(".enc") {
-                    if let Ok(id) = stem.parse::<u64>() {
-                        record_files.push((id, ent.path()));
-                    }
+                    // Only the exact canonical `{queue_id:020}.enc` name is
+                    // accepted; non-canonical numeric copies (e.g. `1.enc`)
+                    // fail closed so duplicates cannot survive a restart.
+                    let id = if stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()) {
+                        stem.parse::<u64>()
+                            .ok()
+                            .filter(|id| format!("{id:020}") == stem)
+                    } else {
+                        None
+                    };
+                    let id = id.ok_or(QueueError::Corrupt("record_filename"))?;
+                    record_files.push((id, ent.path()));
                 }
             }
         }
@@ -334,6 +343,9 @@ impl OutboundQueue {
                 next_id: 1,
                 total_bytes: 0,
             });
+        }
+        if record_files.len() > caps.max_records {
+            return Err(QueueError::QueueFull);
         }
         let mut key_bytes = read_bounded(&key, MAX_KEY_FILE_BYTES)?;
         let cipher = match StoreCipher::import(passphrase.as_str(), &key_bytes) {
@@ -370,6 +382,9 @@ impl OutboundQueue {
             rec_bytes.push(rec.encoded_size()?);
         }
         queue.total_bytes = rec_bytes.iter().sum();
+        if queue.total_bytes > queue.caps.max_bytes {
+            return Err(QueueError::QueueFull);
+        }
         queue.next_id = queue
             .records
             .iter()
@@ -431,7 +446,11 @@ impl OutboundQueue {
     }
 
     fn oldest_created_at(&self) -> Option<u64> {
-        self.records.iter().map(|r| r.created_at_ms).min()
+        self.records
+            .iter()
+            .filter(|r| r.state != QueueState::TerminalFailed)
+            .map(|r| r.created_at_ms)
+            .min()
     }
 
     /// Enqueue a new record at `now_ms`. Enforces record, byte and age caps,
@@ -1300,5 +1319,99 @@ mod tests {
         let q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
         assert!(q.is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_enforces_record_and_byte_caps_on_persisted_records() {
+        let root = temp_root("open-caps");
+        let total: usize;
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q, "!r:example.test", "a", "txn-a", 10).unwrap();
+            enqueue(&mut q, "!r:example.test", "b", "txn-b", 10).unwrap();
+            total = q.total_bytes();
+        }
+        // Over the persisted record cap fails closed.
+        assert!(matches!(
+            OutboundQueue::open(
+                &root,
+                &pass(),
+                QueueCaps::new(1, QUEUE_MAX_BYTES, QUEUE_MAX_AGE_MS)
+            ),
+            Err(QueueError::QueueFull)
+        ));
+        // Over the persisted byte cap fails closed.
+        assert!(matches!(
+            OutboundQueue::open(
+                &root,
+                &pass(),
+                QueueCaps::new(10, total.saturating_sub(1), QUEUE_MAX_AGE_MS)
+            ),
+            Err(QueueError::QueueFull)
+        ));
+        // Opening exactly at the caps succeeds.
+        let q = OutboundQueue::open(&root, &pass(), QueueCaps::new(2, total, QUEUE_MAX_AGE_MS))
+            .unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.total_bytes(), total);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_rejects_non_canonical_record_filenames() {
+        let root = temp_root("canonical-name");
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q, "!r:example.test", "a", "txn-a", 10).unwrap();
+        }
+        let dir = records_dir(&root);
+        let canonical = record_path(&dir, 1);
+        assert!(canonical.exists());
+        for bad_name in ["1.enc", "0000000000000000001.enc", "+1.enc"] {
+            let duplicate = dir.join(bad_name);
+            fs::copy(&canonical, &duplicate).unwrap();
+            assert!(matches!(
+                OutboundQueue::open(&root, &pass(), QueueCaps::default()),
+                Err(QueueError::Corrupt("record_filename"))
+            ));
+            fs::remove_file(&duplicate).unwrap();
+        }
+        // Canonical records alone still open normally.
+        let q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        assert_eq!(q.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_failed_oldest_record_does_not_block_age_cap_across_restart() {
+        let root = temp_root("age-terminal-restart");
+        let pending_root = temp_root("age-pending-restart");
+        let base = 1_700_000_000_000u64;
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            let rec = enqueue(&mut q, "!r:example.test", "old", "txn-old", base).unwrap();
+            q.mark_in_flight(rec.queue_id, base).unwrap();
+            q.apply_send_outcome(rec.queue_id, base + 1, Some(400), None, 0)
+                .unwrap();
+            assert_eq!(
+                q.get(rec.queue_id).unwrap().state,
+                QueueState::TerminalFailed
+            );
+            let mut q2 = OutboundQueue::open(&pending_root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q2, "!r2:example.test", "old", "txn-old2", base).unwrap();
+        }
+        let later = base + QUEUE_MAX_AGE_MS + 1;
+        // Terminal-failed records no longer count as the oldest for the age cap.
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let fresh = enqueue(&mut q, "!r:example.test", "new", "txn-new", later).unwrap();
+        assert_eq!(fresh.state, QueueState::Pending);
+        // A pending oldest record still enforces the age cap after restart.
+        let mut q2 = OutboundQueue::open(&pending_root, &pass(), QueueCaps::default()).unwrap();
+        assert!(matches!(
+            enqueue(&mut q2, "!r2:example.test", "new", "txn-new2", later),
+            Err(QueueError::QueueFull)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&pending_root);
     }
 }
