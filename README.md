@@ -35,7 +35,7 @@ and residual limits.
 | `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` in stage images; the live two-process QEMU proof manifest (`stage3-live-apps/indigo-core/manifest.txt`) adds `ipc: accept indigo-ui`; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app); publishes bounded sanitized `ViewModel` updates and receives typed UI commands (`SendMessage`, `VerifyDevice`, `Redact`) over the live UI IPC channel |
 | `indigo-view-model` | shared view model + UI command schema | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`), typed `UiCommand` schema, and their bounded JSON/envelope encoding; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
-| `indigo-ui` | ui | `caps:` empty in the 3C fixture image; the live two-process QEMU proof manifest (`stage3-live-apps/indigo-ui/manifest.txt`) adds only `ipc: connect indigo-core`; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages). The live path is exercised as **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, distinct PIDs) in the AArch64 QEMU emulator journey (`tools/run_live_ipc_e2e.py`, L1..L5); the Gate 3C fixture app still defaults to deterministic fixture view models, and handset/hardware execution and full 3C sign-off remain pending/unverified |
+| `indigo-ui` | ui | `caps:` empty in the 3C fixture image; the live two-process QEMU proof manifest (`stage3-live-apps/indigo-ui/manifest.txt`) adds only `ipc: connect indigo-core`; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages). The live path is exercised as **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, distinct PIDs) in the AArch64 QEMU emulator journey (`cargo xtask live-ipc-e2e`, L1..L5); the Gate 3C fixture app still defaults to deterministic fixture view models, and handset/hardware execution and full 3C sign-off remain pending/unverified |
 
 The shared sanitized view model and typed `UiCommand` schema live in the leaf
 `indigo-view-model` crate; `indigo-core` and `indigo-ui` both depend on it, so
@@ -62,7 +62,7 @@ packages these staged manifests
 with `indigo-core-live` as `/apps/indigo-core` and `indigo-ui-live` as
 `/apps/indigo-ui` (plus the unchanged Stage 1 `indigo-net` manifest peer);
 existing Stage 1 / CP / Stage 3 E2E and 3C fixture manifests stay unchanged.
-`tools/run_live_ipc_e2e.py` boots that image and asserts serial-log markers
+`cargo xtask live-ipc-e2e` boots that image and asserts serial-log markers
 for the two-process flow: core start/listening, peer identity accepted,
 initial `ViewModel` published, separate `indigo-ui` PID receives and renders
 it, typed `SendMessage` + correlated ACK, a deliberately oversized frame
@@ -114,7 +114,7 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
   QEMU emulator**: `indigo-core` has a bounded `ViewModel` publisher and typed
   command handler (`indigo_core::ui_ipc`), and `indigo-ui` has the matching
   client, state-update merge and command emitter (`indigo_ui::ipc`). The
-  two-process emulator journey (`tools/run_live_ipc_e2e.py`, phases L1..L5)
+  two-process emulator journey (`cargo xtask live-ipc-e2e`, phases L1..L5)
   proves ViewModel delivery/rendering, a typed `SendMessage`/ACK round-trip
   and fail-closed rejection of an oversized frame from a distinct
   `indigo-ui` PID. This remains **emulator-only**: the minimal framebuffer
@@ -133,7 +133,7 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
 - **Open gates (not closed):** **3C layout/input verified on emulator**
   (minimal `indigo-ui` fixture-driven view; the live UI IPC client/server path
   is also exercised as two separate processes in the AArch64 QEMU emulator
-  journey `tools/run_live_ipc_e2e.py`, L1..L5; 3C fixture evidence in
+  journey `cargo xtask live-ipc-e2e`, L1..L5; 3C fixture evidence in
   [`output/stage3-emulator-results.md`](output/stage3-emulator-results.md));
   **full 3C (handset touch/display/frame budget) pending**, **3D handset
   pending**, Stage 3 device execution, and the Fogona (Moto G Play 2024) and
@@ -197,14 +197,14 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
   screenshots in `output/stage3-3c/`) and implemented the live protocol v3 UI
   IPC path (core ViewModel publisher + typed command handler; UI client +
   state update + command emitter). The live path is now **exercised as two
-  separate processes in the AArch64 QEMU emulator**: `tools/run_live_ipc_e2e.py`
+  separate processes in the AArch64 QEMU emulator**: `cargo xtask live-ipc-e2e`
   boots the `stage3-live-apps/` manifest image and asserts L1 core start +
   initial ViewModel, L2 distinct-PID `indigo-ui` receives/renders it, L3 typed
   `SendMessage` + ACK, L4 oversized frame rejected fail-closed by core, and
   L5 clean exits/no leaked content; it is run in
   `.github/workflows/stage3-e2e.yml` alongside the Stage 3 E2E journey.
   **Full 3C (handset touch/display/frame budget) pending. 3D: handset
-  pending. Not closed.** The Stage 3 E2E journey (`tools/run_stage3_e2e.py`, P1..P7:
+  pending. Not closed.** The Stage 3 E2E journey (`cargo xtask stage3-e2e`, P1..P7:
   first boot -> session create -> TLS 1.3 message round-trip -> lock/unlock
   -> reboot/resume -> stanza persistence -> clean shutdown) is **PASS
   (emulator journey)** with evidence in `output/stage3-e2e.json` /
@@ -298,7 +298,7 @@ VIOLETOS_DIR=/path/to/violetos cargo xtask stage2-cp4
 # -> P5 reboot/resume -> P6 stanza persistence -> P7 clean shutdown
 VIOLETOS_DIR=/path/to/violetos cargo xtask build stage3-e2e
 VIOLETOS_DIR=/path/to/violetos cargo xtask package stage3-e2e
-python3 tools/run_stage3_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
+cargo xtask stage3-e2e --image ~/violetos/build/sel4/qemu-aarch64 \
   --json output/stage3-e2e.json
 
 # Live-IPC two-process journey (emulator only; no homeserver needed):
@@ -306,7 +306,7 @@ python3 tools/run_stage3_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
 # -> L3 typed SendMessage + ACK -> L4 oversized frame rejected fail-closed
 VIOLETOS_DIR=/path/to/violetos cargo xtask build stage3-live-ipc
 VIOLETOS_DIR=/path/to/violetos cargo xtask package stage3-live-ipc
-python3 tools/run_live_ipc_e2e.py --image ~/violetos/build/sel4/qemu-aarch64 \
+cargo xtask live-ipc-e2e --image ~/violetos/build/sel4/qemu-aarch64 \
   --json output/live-ipc-e2e.json
 python3 tools/run_stage3_hil.py   # handset bench stub; SKIPs with no device
 ```

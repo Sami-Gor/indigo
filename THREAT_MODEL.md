@@ -35,7 +35,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   state update and command emitter with bounded caps/queues and fail-closed
   validation) are implemented. The live UI IPC path is now **exercised as two
   separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, distinct
-  PIDs) in the AArch64 QEMU emulator journey `tools/run_live_ipc_e2e.py`
+  PIDs) in the AArch64 QEMU emulator journey `cargo xtask live-ipc-e2e`
   (L1..L5, run in `.github/workflows/stage3-e2e.yml`): initial ViewModel
   delivery/rendering, typed `SendMessage` + ACK, fail-closed rejection of an
   oversized frame and clean exits with no content/identifier leakage. Suites:
@@ -134,7 +134,7 @@ Indigo splits three natures:
    packages those staged manifests with `indigo-core-live` and
    `indigo-ui-live` as separate apps. The path is **implemented, host-tested,
    and exercised as two separate processes in the AArch64 QEMU emulator**
-   (`tools/run_live_ipc_e2e.py`, L1..L5); hardware validation remains open and
+   (`cargo xtask live-ipc-e2e`, L1..L5); hardware validation remains open and
    no hardware validation is claimed.
 
 Other planned controls:
@@ -191,7 +191,7 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 | Control | Evidence |
 | --- | --- |
 | Split into boot-image apps with mutual `ipc:` grants (`indigo-core`: `ipc: connect indigo-net`, no `caps: net`; `indigo-net`: `caps: net`, `ipc: accept indigo-core`; 3C `indigo-ui` fixture manifest: `caps:` empty, no IPC) | `stage1-apps/*/manifest.txt`, `stage3-apps/indigo-ui/manifest.txt`; image `/apps/.manifests` |
-| Live separate-app UI manifest pair (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`; `indigo-ui`: `caps:` empty + `ipc: connect indigo-core`) packaged into the live-IPC QEMU image; existing Stage 1/CP/Stage 3 E2E/3C fixture manifests unchanged | `stage3-live-apps/*/manifest.txt`; host manifest test; `cargo xtask package stage3-live-ipc`; `tools/run_live_ipc_e2e.py` L1..L5 (`started /apps/indigo-core as pid`, `started /apps/indigo-ui as pid`, distinct PIDs; emulator only) |
+| Live separate-app UI manifest pair (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`; `indigo-ui`: `caps:` empty + `ipc: connect indigo-core`) packaged into the live-IPC QEMU image; existing Stage 1/CP/Stage 3 E2E/3C fixture manifests unchanged | `stage3-live-apps/*/manifest.txt`; host manifest test; `cargo xtask package stage3-live-ipc`; `cargo xtask live-ipc-e2e` L1..L5 (`started /apps/indigo-core as pid`, `started /apps/indigo-ui as pid`, distinct PIDs; emulator only) |
 | `indigo-core` cannot open network sockets: AF_INET TCP and UDP both fail with `EACCES` (errno 13); `indigo-net` is the only app holding `Cap::Net` | QEMU guest log: `indigo-core: network_denied=true tcp_errno=13 udp_errno=13 expected=EACCES`; `[open] policy: indigo-core (pid 116) may not use net` |
 | `indigo-core` <-> `indigo-net` channel over `/dev/violet/ipc/listen/indigo-net` and `/dev/violet/ipc/connect/indigo-net`; runtime injects peer identity | `indigo-net: peer=indigo-core identity=ok`; `indigo-core: ipc_connected=true ... peer=indigo-net cap_net=false` |
 | Bounded request/response framing (max request 1 KiB, max response body 64 KiB), reject oversize before allocation | `indigo-core/src/framing.rs`, `indigo-net/src/framing.rs`; guest `framing_bounds max_request=1024 max_response_body=65536`; host unit tests |
@@ -245,7 +245,7 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
   unknown/replayed rejection (fail closed), bounded-queue backpressure, the
   `indigo-ui` no-net/no-`/data`/no-key capability boundary, and proof that a
   core ViewModel contains no identities, keys, tokens or message bodies.
-- **Two-process QEMU emulator journey (`tools/run_live_ipc_e2e.py`, L1..L5):**
+- **Two-process QEMU emulator journey (`cargo xtask live-ipc-e2e`, L1..L5):**
   the live-IPC image packages `stage3-live-apps/` manifests; serial-log markers
   prove `indigo-core` starts and listens, accepts the `indigo-ui` peer
   identity, publishes its initial sanitized ViewModel, and receives one typed

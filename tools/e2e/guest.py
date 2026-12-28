@@ -434,7 +434,8 @@ class Session:
 
 
 # ---------------------------------------------------------------------------
-# Host-side helpers (used by the root stage runners and run_stage3_e2e.py)
+# Host-side helpers (kept for compatibility; Stage 3 E2E / live-IPC host
+# orchestration is in cargo xtask; the scripted viewers use guest.Session)
 # ---------------------------------------------------------------------------
 def cpio_file_size(cpio, target):
     """Size of `target` in the newc cpio image, or -1 when absent."""

@@ -8,7 +8,7 @@ The emulator evidence renders deterministic fixture view models. The live
 protocol v3 UI IPC path (core `ViewModel` publisher + typed command handler;
 UI client, state update and command emitter) is implemented, host-tested and
 exercised as two separate processes in the AArch64 QEMU emulator journey
-(`tools/run_live_ipc_e2e.py`, L1..L5); hardware validation is not yet done.
+(`cargo xtask live-ipc-e2e`, L1..L5); hardware validation is not yet done.
 **Full Gate 3C remains OPEN pending handset touch/display/frame-budget
 sign-off, and Gate 3D remains OPEN pending a handset.** Emulator evidence
 alone does not close either gate.
@@ -41,7 +41,7 @@ and input checks on the VioletOS AArch64 emulator:
 - Live `indigo-core` ↔ `indigo-ui` IPC wiring in the 3C fixture harness: the
   live path is implemented, host-tested and exercised as two separate
   processes in the AArch64 QEMU emulator journey (`indigo-core/src/ui_ipc.rs`,
-  `indigo-ui/src/ipc.rs`, `tools/run_live_ipc_e2e.py`), but the 3C emulator
+  `indigo-ui/src/ipc.rs`, `cargo xtask live-ipc-e2e`), but the 3C emulator
   harness still runs deterministic fixtures and hardware validation remains
   open.
 
@@ -82,7 +82,7 @@ pub struct Line { pub text: String, pub kind: LineKind } // Incoming | Outgoing 
   bounded queues/backpressure (core publisher 4, core command queue 8, UI
   outbound queue 16) and `Zeroizing` command/envelope/frame buffers apply. The
   3C fixture app still renders deterministic fixture view models; the
-  two-process live-IPC AArch64 QEMU journey (`tools/run_live_ipc_e2e.py`,
+  two-process live-IPC AArch64 QEMU journey (`cargo xtask live-ipc-e2e`,
   L1..L5) uses a feature-gated `indigo-ui-live` proof binary as its own
   process (emulator only; hardware unverified).
 - **Single read-only core accessor:** `indigo_core::view::view_model(machine,

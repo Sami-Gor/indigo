@@ -10,7 +10,7 @@ emulator cannot close:
   and extreme-string sign-off (3C-01..05); the emulator only proves the
   layout/input level (see `output/stage3-emulator-results.md`).
 
-The emulator journey (`tools/run_stage3_e2e.py`) is **not** a substitute for
+The emulator journey (`cargo xtask stage3-e2e`) is **not** a substitute for
 these checks. Emulator runs must never mark 3C or 3D closed.
 
 ## Runner
@@ -68,7 +68,7 @@ in `violetos-pin.txt`; do not flash from an unpinned tree.
 ## Host-side phases reused from the emulator journey
 
 Where the handset transport permits, the same host-side checks from
-`tools/run_stage3_e2e.py` P2..P7 are reused against the real device:
+`cargo xtask stage3-e2e` P2..P7 are reused against the real device:
 
 - **P2 session create:** login over TLS 1.3 to the throwaway homeserver,
   `session.enc` + `session-epoch` written, epoch E0 recorded, Cap::Net denial

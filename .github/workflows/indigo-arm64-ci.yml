@@ -91,7 +91,7 @@ jobs:
           diff -u "$core" "$net" || true
           exit 1
       - name: Check indigo-core stays offline
-        run: bash tools/check_core_offline.sh
+        run: cargo xtask check-core-offline
       - name: indigo-ui tests (M1 band/render + M3 input hooks)
         run: cargo test --locked -p indigo-ui
       - name: cargo test
