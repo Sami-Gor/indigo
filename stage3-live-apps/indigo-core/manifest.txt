@@ -1,0 +1,4 @@
+# Live UI image: crypto-core accepts the UI channel and connects to indigo-net.
+ipc: connect indigo-net
+ipc: accept indigo-ui
+why: Use bounded IPC for the proxy and live sanitized ViewModel UI updates

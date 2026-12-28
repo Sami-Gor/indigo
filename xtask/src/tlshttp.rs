@@ -5,7 +5,9 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use indigo_net::http::{self, HttpError};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -15,6 +17,45 @@ pub fn errno_text(e: &std::io::Error) -> String {
     let n = e.raw_os_error().unwrap_or(0);
     let t = e.to_string();
     format!("[Errno {n}] {}", t.split(" (os error").next().unwrap_or(""))
+}
+
+/// Floor for timeout values in seconds (matches the previous `.max(0.001)`).
+pub const MIN_TIMEOUT_SECS: f64 = 0.001;
+/// Ceiling for timeout values in seconds: one hour.
+pub const MAX_TIMEOUT_SECS: f64 = 3600.0;
+
+/// Validate and bound a timeout in seconds. Non-finite values (NaN/inf) and
+/// negative values are rejected; finite values are clamped to
+/// `MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS` before conversion to `Duration`.
+pub fn bounded_timeout(timeout: f64) -> Result<Duration, String> {
+    if !timeout.is_finite() {
+        return Err("timeout must be a finite number".to_string());
+    }
+    if timeout < 0.0 {
+        return Err("timeout must not be negative".to_string());
+    }
+    Ok(Duration::from_secs_f64(
+        timeout.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
+    ))
+}
+
+/// Parse a `--timeout` CLI value (seconds), rejecting non-numeric, non-finite
+/// and negative values and clamping finite values to the same bounds as
+/// [`bounded_timeout`].
+pub fn parse_timeout(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| format!("invalid float value: '{value}'"))?;
+    if !parsed.is_finite() {
+        return Err(format!("invalid float value: '{value}' (must be finite)"));
+    }
+    if parsed < 0.0 {
+        return Err(format!(
+            "invalid float value: '{value}' (must not be negative)"
+        ));
+    }
+    Ok(parsed.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
 }
 
 /// Loads the CA file. Err carries a message shaped like the Python failure.
@@ -49,21 +90,28 @@ pub struct Response {
     pub tls_version: String,
 }
 
-fn dechunk(b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let Some(j) = b[i..].windows(2).position(|w| w == b"\r\n") else { break };
-        let line = String::from_utf8_lossy(&b[i..i + j]);
-        let n = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        let start = i + j + 2;
-        out.extend_from_slice(&b[start..(start + n).min(b.len())]);
-        i = start + n + 2;
-    }
-    out
+/// Bounded HTTP response cap for xtask's test-homeserver client (larger than
+/// the guest proxy cap so sync/probe responses fit).
+const MAX_TLSHTTP_RESPONSE: usize = 8 * 1024 * 1024;
+
+/// Strictly parse one complete raw HTTP response using the same hardened
+/// parser as indigo-net (exact HTTP/1.0 or HTTP/1.1 status line, duplicate /
+/// conflicting Content-Length and TE+CL rejection, strict headers/chunked
+/// framing, and TLS EOF handling).
+pub(crate) fn parse_response(raw: &[u8], eof_clean: bool) -> Result<http::HttpResponse, String> {
+    http::parse_response_bounded(raw, MAX_TLSHTTP_RESPONSE, MAX_TLSHTTP_RESPONSE, eof_clean)
+        .map_err(|e| e.as_str().to_string())
+}
+
+/// Read a bounded HTTP response from a TLS/stream reader, preserving the
+/// distinction between clean EOF (`Ok(0)` / close_notify) and unexpected EOF
+/// (`UnexpectedEof`, e.g. TCP closed without TLS close_notify), then parse it
+/// strictly.
+fn read_response<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<http::HttpResponse, HttpError> {
+    http::read_and_parse_response(reader, MAX_TLSHTTP_RESPONSE, MAX_TLSHTTP_RESPONSE, deadline)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,8 +127,12 @@ pub fn request(
     user_agent: &str,
     timeout: f64,
 ) -> Result<Response, String> {
-    let t = Duration::from_secs_f64(timeout.max(0.001));
-    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
+    let t = bounded_timeout(timeout)?;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("no address")?;
     let tcp = TcpStream::connect_timeout(&addr, t).map_err(|e| errno_text(&e))?;
     let _ = tcp.set_read_timeout(Some(t));
     let _ = tcp.set_write_timeout(Some(t));
@@ -114,30 +166,144 @@ pub fn request(
         _ => "unknown",
     }
     .to_string();
-    let mut raw = Vec::new();
-    // A peer closing without close_notify shows up as UnexpectedEof; treat the
-    // bytes received so far as the response, as http.client does.
-    match tls.read_to_end(&mut raw) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
-        Err(e) => {
-            if raw.is_empty() {
-                return Err(e.to_string());
-            }
+    let deadline = Instant::now() + t;
+    let parsed = read_response(&mut tls, deadline).map_err(|e| e.as_str().to_string())?;
+    Ok(Response {
+        status: parsed.status,
+        body: parsed.body.to_vec(),
+        tls_version: version,
+        content_type: parsed.content_type.unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_timeout_rejects_non_finite_negative_and_garbage() {
+        for bad in [
+            "NaN", "nan", "inf", "-inf", "1e309", "-1", "-0.5", "abc", "",
+        ] {
+            assert!(parse_timeout(bad).is_err(), "must reject {bad:?}");
         }
     }
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad response")?;
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut rbody = raw[split + 4..].to_vec();
-    let content_type = head
-        .split("\r\n")
-        .skip(1)
-        .find(|l| l.split_once(':').map(|(k, _)| k.trim().eq_ignore_ascii_case("content-type")).unwrap_or(false))
-        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()))
-        .unwrap_or_default();
-    let status: u16 = head.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        rbody = dechunk(&rbody);
+
+    #[test]
+    fn parse_timeout_clamps_extremes_and_accepts_normal_values() {
+        assert_eq!(parse_timeout("15").unwrap(), 15.0);
+        assert_eq!(parse_timeout(" 0.5 ").unwrap(), 0.5);
+        assert_eq!(parse_timeout("0").unwrap(), MIN_TIMEOUT_SECS);
+        assert_eq!(parse_timeout("1e300").unwrap(), MAX_TIMEOUT_SECS);
+        assert_eq!(parse_timeout("100000").unwrap(), MAX_TIMEOUT_SECS);
     }
-    Ok(Response { status, body: rbody, tls_version: version, content_type })
+
+    #[test]
+    fn bounded_timeout_rejects_invalid_and_bounds_finite_values() {
+        assert!(bounded_timeout(f64::NAN).is_err());
+        assert!(bounded_timeout(f64::INFINITY).is_err());
+        assert!(bounded_timeout(f64::NEG_INFINITY).is_err());
+        assert!(bounded_timeout(-0.1).is_err());
+        assert_eq!(bounded_timeout(15.0).unwrap(), Duration::from_secs(15));
+        assert_eq!(
+            bounded_timeout(0.0).unwrap(),
+            Duration::from_secs_f64(MIN_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            bounded_timeout(f64::MAX).unwrap(),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            bounded_timeout(1e300).unwrap(),
+            Duration::from_secs_f64(MAX_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn strict_http_parser_rejects_bad_version_and_smuggling() {
+        for raw in [
+            b"HTTP/1.10 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            b"HTTP/1.1x 200 OK\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+            b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n".to_vec(),
+        ] {
+            assert!(parse_response(&raw, true).is_err());
+        }
+        let ok = parse_response(
+            b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body.as_slice(), b"{}");
+        assert_eq!(ok.content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn tls_unexpected_eof_without_close_notify_is_fail_closed() {
+        struct EofReader {
+            data: Vec<u8>,
+            pos: usize,
+            eof: Option<std::io::ErrorKind>,
+        }
+        impl Read for EofReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.data.len() {
+                    let n = (self.data.len() - self.pos).min(out.len()).min(3);
+                    out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                if let Some(kind) = self.eof.take() {
+                    return Err(std::io::Error::new(kind, "simulated eof"));
+                }
+                Ok(0)
+            }
+        }
+        let run = |raw: &[u8], eof: Option<std::io::ErrorKind>| {
+            let mut reader = EofReader {
+                data: raw.to_vec(),
+                pos: 0,
+                eof,
+            };
+            read_response(&mut reader, Instant::now() + Duration::from_secs(5))
+        };
+        let close_delimited = b"HTTP/1.1 200 OK\r\n\r\npartial".to_vec();
+        assert_eq!(
+            run(&close_delimited, Some(std::io::ErrorKind::UnexpectedEof)),
+            Err(HttpError::UnexpectedEof)
+        );
+        assert_eq!(
+            run(&close_delimited, None).unwrap().body.as_slice(),
+            b"partial"
+        );
+        let truncated_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort".to_vec();
+        assert_eq!(
+            run(&truncated_cl, Some(std::io::ErrorKind::UnexpectedEof)),
+            Err(HttpError::BadContentLength)
+        );
+        let truncated_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n".to_vec();
+        assert_eq!(
+            run(&truncated_chunked, Some(std::io::ErrorKind::UnexpectedEof)),
+            Err(HttpError::BadChunked)
+        );
+        let complete_cl = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+        assert_eq!(
+            run(&complete_cl, Some(std::io::ErrorKind::UnexpectedEof))
+                .unwrap()
+                .body
+                .as_slice(),
+            b"hello"
+        );
+        let complete_chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+                .to_vec();
+        assert_eq!(
+            run(&complete_chunked, None).unwrap().body.as_slice(),
+            b"hello"
+        );
+    }
 }

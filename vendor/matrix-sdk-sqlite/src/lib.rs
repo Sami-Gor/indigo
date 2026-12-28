@@ -28,6 +28,7 @@ mod crypto_store;
 mod error;
 #[cfg(feature = "event-cache-store")]
 mod event_cache_store;
+mod integrity;
 #[cfg(feature = "media-store")]
 mod media_store;
 #[cfg(feature = "state-store")]
@@ -45,7 +46,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "crypto-store")]
 pub use self::crypto_store::SqliteCryptoStore;
-pub use self::error::OpenStoreError;
+pub use self::error::{Error as SqliteStoreError, OpenStoreError};
+
+/// The SQLite database file name used by the crypto store.
+pub const CRYPTO_DATABASE_NAME: &str = "matrix-sdk-crypto.sqlite3";
 #[cfg(feature = "event-cache-store")]
 pub use self::event_cache_store::{
     DATABASE_NAME as EVENT_CACHE_STORE_DATABASE_NAME, SqliteEventCacheStore,
@@ -102,6 +106,8 @@ pub struct SqliteStoreConfig {
     pool_config: PoolConfig,
     /// The runtime configuration to apply when opening an SQLite connection.
     runtime_config: RuntimeConfig,
+    /// Optional path of the sealed external crypto-store epoch anchor.
+    anchor_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for SqliteStoreConfig {
@@ -133,7 +139,15 @@ impl SqliteStoreConfig {
             pool_config: PoolConfig::new(max(POOL_MINIMUM_SIZE, num_cpus::get_physical() * 4)),
             runtime_config: RuntimeConfig::default(),
             secret: None,
+            anchor_path: None,
         }
+    }
+
+    /// Configure the external sealed epoch anchor used by the crypto store to
+    /// detect rollback of the whole crypto directory.
+    pub fn integrity_anchor(mut self, path: impl Into<PathBuf>) -> Self {
+        self.anchor_path = Some(path.into());
+        self
     }
 
     /// Similar to [`SqliteStoreConfig::new`], but with defaults tailored for a

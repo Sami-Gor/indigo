@@ -71,6 +71,14 @@ pub enum OpenStoreError {
     /// Failed to save the store cipher to the DB.
     #[error("Failed to save the store cipher to the DB: {0}")]
     SaveCipher(#[source] rusqlite::Error),
+
+    /// Indigo crypto-store integrity failure (static code only).
+    #[error("crypto store integrity failure: {0}")]
+    Integrity(&'static str),
+
+    /// Indigo crypto-store rollback detected (static code only).
+    #[error("crypto store rollback detected: {0}")]
+    Rollback(&'static str),
 }
 
 #[derive(Debug, Error)]
@@ -137,6 +145,15 @@ pub enum Error {
          {required} bytes are required, {available} are available"
     )]
     InsufficientDiskSpace { required: u64, available: u64 },
+
+    #[error("crypto store integrity failure: {0}")]
+    Integrity(&'static str),
+
+    #[error("crypto store row blob failed row-binding authentication")]
+    RelocatedBlob,
+
+    #[error("crypto store rollback detected: {0}")]
+    CryptoRollback(&'static str),
 }
 
 macro_rules! impl_from {

@@ -4,7 +4,7 @@ Phase 1.1 / Stage 0 research record for Indigo (historical).
 
 > **Historical snapshot (Stage 0).** The references below are to the Stage 0
 > VioletOS pin `d9f05704` and Rust 1.91.1. Current pin: VioletOS `23da419e`,
-> Rust 1.98.1, Stage 2 complete through CP4 at `main` `a9e9a5f` (see
+> Rust 1.98.1, Stage 2 complete through CP4 at `main` `8088c7fa736e2cffb98214be139acda637cef84f` (see
 > `README.md`).
 
 - **VioletOS pin:** `Immortal-Protocols/VioletOS` commit

@@ -10,7 +10,7 @@
 //!   preserved; no state is corrupted.
 
 use crate::render::{
-    self, key_at, send_button_rect, BAND_ROWS, INPUT_Y0, INPUT_Y1, Key, STATUS_Y0, STATUS_Y1,
+    self, key_at, send_button_rect, Key, BAND_ROWS, INPUT_Y0, INPUT_Y1, STATUS_Y0, STATUS_Y1,
 };
 use crate::view::{Line, LineKind, Status, ViewModel};
 
@@ -56,7 +56,13 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(vm: ViewModel) -> Self {
-        UiState { vm, focused: false, last_tap_us: None, last_tap_pos: None, sent_count: 0 }
+        UiState {
+            vm,
+            focused: false,
+            last_tap_us: None,
+            last_tap_pos: None,
+            sent_count: 0,
+        }
     }
 
     /// Process a touch-down at screen coordinates `(x, y)` at monotonic time
@@ -69,7 +75,10 @@ impl UiState {
         // 2) Debounce / ghost-tap suppression.
         if let (Some(prev_t), Some((px, py))) = (self.last_tap_us, self.last_tap_pos) {
             let dt = t_us.saturating_sub(prev_t);
-            if dt < TAP_DEBOUNCE_US && (x - px).abs() <= GHOST_RADIUS_PX && (y - py).abs() <= GHOST_RADIUS_PX {
+            if dt < TAP_DEBOUNCE_US
+                && x.abs_diff(px) <= GHOST_RADIUS_PX as u32
+                && y.abs_diff(py) <= GHOST_RADIUS_PX as u32
+            {
                 return Vec::new();
             }
         }
@@ -143,16 +152,59 @@ impl UiState {
     }
 
     /// Move the draft to the transcript as an outgoing line. Empty drafts do
-    /// not send (no event, no state change).
+    /// not send (no event, no state change). This is an optimistic UI update:
+    /// a successful core result confirms it via [`confirm_send`](Self::confirm_send),
+    /// while a failure rolls it back via [`fail_send`](Self::fail_send).
     pub fn send(&mut self) -> Option<String> {
         if self.vm.draft.is_empty() {
             return None;
         }
         let text = std::mem::take(&mut self.vm.draft);
         self.vm.cursor = 0;
-        self.vm.transcript.push(Line::new(text.clone(), LineKind::Outgoing));
+        self.vm
+            .transcript
+            .push(Line::new(text.clone(), LineKind::Outgoing));
         self.sent_count += 1;
         Some(text)
+    }
+
+    /// Confirm that the optimistic send succeeded. Success is only reported
+    /// after the core accepts/sends the message.
+    pub fn confirm_send(&mut self) {
+        self.vm.status = Status::Online;
+        self.vm.banner = None;
+    }
+
+    /// Roll back the most recent optimistic send after the core reports a
+    /// failure. Removes the outgoing transcript line, restores the draft when
+    /// empty, decrements `sent_count`, and surfaces the static error code in
+    /// the status/banner instead of reporting success.
+    pub fn fail_send(&mut self, code: &'static str) {
+        let code = if !code.is_empty()
+            && code.len() <= 48
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            code
+        } else {
+            "E_SEND"
+        };
+        if let Some(pos) = self
+            .vm
+            .transcript
+            .iter()
+            .rposition(|line| line.kind == LineKind::Outgoing)
+        {
+            let text = self.vm.transcript.remove(pos).text;
+            if self.vm.draft.is_empty() {
+                self.vm.draft = text;
+                self.vm.cursor = self.vm.draft.chars().count();
+            }
+            self.sent_count = self.sent_count.saturating_sub(1);
+        }
+        self.vm.status = Status::Error;
+        self.vm.banner = Some(format!("Send failed: {code}"));
     }
 
     /// Screen lock / focus loss: the draft and cursor stay in memory intact.
@@ -228,5 +280,123 @@ pub fn fixture_view_model(index: usize) -> ViewModel {
             cursor: "مرحبا 你好 😀👍🏽".chars().count(),
             banner: Some("3C-04 emoji/CJK/RTL".to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with_last_tap(px: i32, py: i32, t_us: u64) -> UiState {
+        let mut state = UiState::new(fixture_view_model(0));
+        state.last_tap_us = Some(t_us);
+        state.last_tap_pos = Some((px, py));
+        state
+    }
+
+    #[test]
+    fn touch_debounce_extreme_coordinates_do_not_overflow() {
+        let mut state = state_with_last_tap(i32::MIN, i32::MIN, 0);
+        let _ = state.handle_touch_down(i32::MAX, i32::MAX, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "far extreme tap is not debounced"
+        );
+
+        let mut state = state_with_last_tap(100, i32::MIN, 0);
+        let _ = state.handle_touch_down(100, i32::MAX, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "y-axis extreme tap is not debounced"
+        );
+
+        let mut state = state_with_last_tap(i32::MIN, 100, 0);
+        let _ = state.handle_touch_down(i32::MAX, 100, 1);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1),
+            "x-axis extreme tap is not debounced"
+        );
+    }
+
+    #[test]
+    fn touch_debounce_nearby_tap_still_coalesces() {
+        let mut state = state_with_last_tap(100, 200, 1_000);
+        assert!(state.handle_touch_down(108, 192, 1_001).is_empty());
+        assert_eq!(
+            state.last_tap_us,
+            Some(1_000),
+            "within radius/time is coalesced"
+        );
+        let _ = state.handle_touch_down(109, 200, 1_001);
+        assert_eq!(
+            state.last_tap_us,
+            Some(1_001),
+            "outside ghost radius is a new tap"
+        );
+    }
+
+    #[test]
+    fn failed_send_rolls_back_optimistic_line_and_surfaces_error_code() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "hello".to_string();
+        state.vm.cursor = 5;
+        let text = state.send().unwrap();
+        assert_eq!(text, "hello");
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            1
+        );
+        state.fail_send("E_SEND_ENCRYPT");
+        assert_eq!(state.sent_count, 0, "failed send is not counted as sent");
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            0,
+            "failed outgoing line is removed"
+        );
+        assert_eq!(state.vm.draft, "hello");
+        assert_eq!(state.vm.cursor, 5);
+        assert_eq!(state.vm.status, Status::Error);
+        assert!(state
+            .vm
+            .banner
+            .as_deref()
+            .unwrap_or("")
+            .contains("E_SEND_ENCRYPT"));
+    }
+
+    #[test]
+    fn confirmed_successful_send_keeps_outgoing_line_and_clears_banner() {
+        let mut state = UiState::new(ViewModel::new(Status::Online));
+        state.vm.draft = "sent".to_string();
+        state.vm.cursor = 4;
+        assert_eq!(state.send().as_deref(), Some("sent"));
+        state.confirm_send();
+        assert_eq!(state.sent_count, 1);
+        assert_eq!(
+            state
+                .vm
+                .transcript
+                .iter()
+                .filter(|l| l.kind == LineKind::Outgoing)
+                .count(),
+            1
+        );
+        assert_eq!(state.vm.status, Status::Online);
+        assert_eq!(state.vm.banner, None);
+        assert!(state.vm.draft.is_empty());
     }
 }

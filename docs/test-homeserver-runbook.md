@@ -15,25 +15,27 @@ All generated state goes under the ignored `build/` tree (`.gitignore` has
 `/build/`), by default `build/tmp/test-homeserver/`, mode `0700`; credential
 and config files are mode `0600`:
 
-| File | Purpose |
-| --- | --- |
-| `scripts/test-homeserver-start.sh` | Prepare ephemeral state, start Synapse (native binary, venv install, or Docker container) / Conduit on `127.0.0.1:8008`, start the TLS proxy on `127.0.0.1:8448`, register the throwaway account, verify TLS/versions/login, print non-secret summary. Auto-selects a Python linked against OpenSSL 3+ for TLS 1.3 (override with `TEST_HOMESERVER_PYTHON`). |
-| `scripts/test-homeserver-prepare.py` | Generate random credentials/secrets, local CA + server cert (SAN `DNS:<name>`), Synapse `homeserver.yaml` (with `msc3575_enabled: true`) or Conduit `conduit.toml`, and `mapping.json`. |
-| `scripts/test-homeserver-register.py` | Register the throwaway account over the loopback HTTP listener and save `user_id`/`access_token` in `credentials.json` (0600). |
-| `scripts/test-homeserver-tls-proxy.py` | TLS terminator in front of the loopback HTTP listener; uses the generated cert; logs no request data. |
-| `scripts/test-homeserver-check.py` | Verify TLS (SNI + hostname verification against `ca.pem`), `GET /_matrix/client/versions`, and password login; prints statuses only. |
-| `scripts/test-homeserver-probe.py` | Probe simplified Sliding Sync (initial, query-`pos` long-poll, body-`pos` ignored), classic `GET /v3/sync` fallback, and a second device login/whoami; prints statuses only. |
-| `scripts/test-homeserver-test-config.py` | Create a throwaway room + canary message, verify it through simplified Sliding Sync, write `test-config.json` and the `VIOLET_INITFS_EXTRA` profile (`initfs-extra/etc/indigo/test-config.json`). |
-| `scripts/test-homeserver-stop.sh` | Stop the proxy and homeserver; `--purge` deletes the state directory. |
+The flow is implemented in Rust under `xtask` (`cargo xtask homeserver ...`):
 
-Secrets hygiene built into the scripts:
+| Command | Purpose |
+| --- | --- |
+| `cargo xtask homeserver start` | Prepare ephemeral state, start Synapse (native binary, venv install, or Docker container) / Conduit on `127.0.0.1:8008`, start the TLS proxy on `127.0.0.1:8448`, register the throwaway account, verify TLS/versions/login, print non-secret summary. The TLS proxy uses rustls and negotiates TLS 1.3. |
+| `cargo xtask homeserver prepare` | Generate random credentials/secrets, local CA + server cert (SAN `DNS:<name>`), Synapse `homeserver.yaml` (with `msc3575_enabled: true`) or Conduit `conduit.toml`, and `mapping.json`. |
+| `cargo xtask homeserver make-certs` | Generate a local CA + server cert in `--out-dir` (used for the untrusted-CA proxy certs). |
+| `cargo xtask homeserver register` | Register the throwaway account over the loopback HTTP listener and save `user_id`/`access_token` in `credentials.json` (0600). |
+| `cargo xtask homeserver tls-proxy` | TLS terminator in front of the loopback HTTP listener (rustls); uses the generated cert; logs no request data. |
+| `cargo xtask homeserver check` | Verify TLS (SNI + hostname verification against `ca.pem`), `GET /_matrix/client/versions`, and password login; prints statuses only. |
+| `cargo xtask homeserver probe` | Probe simplified Sliding Sync (initial, query-`pos` long-poll, body-`pos` ignored), classic `GET /v3/sync` fallback, and a second device login/whoami; prints statuses only. |
+| `cargo xtask homeserver test-config` | Create a throwaway room + canary message, verify it through simplified Sliding Sync, write `test-config.json` and the `VIOLET_INITFS_EXTRA` profile (`initfs-extra/etc/indigo/test-config.json`). |
+| `cargo xtask homeserver stop` | Stop the proxy and homeserver; `--purge` deletes the state directory. |
+
+Secrets hygiene built into the xtask flow:
 
 - Username, password, `registration_shared_secret`, `macaroon_secret_key`,
-  `form_secret` and TLS private keys are generated fresh per run with
-  Python's `secrets` module, never from fixed values.
+  `form_secret` and TLS private keys are generated fresh per run from the OS
+  CSPRNG, never from fixed values.
 - Passwords are never passed on a command line, never printed to stdout or
-  stderr, and never written to logs. The scripts run with `umask 077`, no
-  `set -x`, state dir `0700`, secret files `0600`.
+  stderr, and never written to logs. State dir `0700`, secret files `0600`.
 - `credentials.json` and `homeserver.yaml` live only under `build/tmp/...`
   (ignored by git). Do not paste them into issues, commits, or CI logs.
 - Stop with `--purge` when done. Never enable public registration on a
@@ -75,8 +77,8 @@ The relevant code is read-only reference in the pinned VioletOS checkout
 ### `VIOLET_NET_HOSTS` and the stand-in mapping
 
 `tools/net_relay.py`'s `Relay` reads `VIOLET_NET_HOSTS` as a JSON object at
-construction time (when `tools/run.py` starts `NetRelay(ram)`; `run_stage1.py`
-uses `run.main`, so setting the variable in its environment is enough):
+construction time (when `tools/run.py` starts `NetRelay(ram)`; `cargo xtask
+stage1` uses `run.main`, so setting the variable in its environment is enough):
 
 ```json
 {"indigo-hs.test": "127.0.0.1:8448"}
@@ -127,12 +129,12 @@ will gate the `198.18.0.0/15` allowance behind a **QEMU-only feature**:
 
 ## TLS certificate guidance
 
-`scripts/test-homeserver-prepare.py` creates a local test CA (`ca.pem`,
-`ca-key.pem`, ECDSA P-256, SHA-256, `CA:TRUE`, `keyCertSign`/`cRLSign`) and a
-server certificate (`server.pem`, `server-key.pem`, `SAN DNS:<name>`,
-`extendedKeyUsage=serverAuth`). `test-homeserver-tls-proxy.py` terminates TLS
-with it (minimum TLS 1.2; with OpenSSL 3/Python 3.12 it negotiates TLS 1.3,
-which `indigo-net` requires). Synapse and Conduit both run plain HTTP on
+`cargo xtask homeserver prepare` (via `make-certs`/its openssl CA flow)
+creates a local test CA (`ca.pem`, `ca-key.pem`, ECDSA P-256, SHA-256,
+`CA:TRUE`, `keyCertSign`/`cRLSign`) and a server certificate (`server.pem`,
+`server-key.pem`, `SAN DNS:<name>`, `extendedKeyUsage=serverAuth`).
+`cargo xtask homeserver tls-proxy` uses rustls and negotiates TLS 1.3, which
+`indigo-net` requires. Synapse and Conduit both run plain HTTP on
 `127.0.0.1:8008` behind this proxy, so the certificate setup is the same for
 either implementation.
 
@@ -160,7 +162,7 @@ Important caveats:
   `/etc/ssl/certs` today**: `indigo-net/src/bin/indigo-net.rs` builds its
   `RootCertStore` from the embedded `webpki-roots` crate only. A local test
   CA therefore works for VioletOS apps that use the system store and for the
-  host-side `test-homeserver-check.py`, but **not** for the current Stage 1
+  host-side `cargo xtask homeserver check`, but **not** for the current Stage 1
   `indigo-net` binary. For Stage 1 against a local test homeserver you would
   need either a later change to load the system/custom root store (out of
   scope here; crates are not modified) or a certificate valid under public
@@ -176,12 +178,9 @@ Important caveats:
   provide a publicly trusted certificate (e.g. Let's Encrypt via certbot /
   Caddy / nginx) on port 443/8448; no custom CA or `VIOLET_SSL_CERTS` needed.
   Keep the homeserver bound to loopback and terminate TLS with the proxy or a
-  reverse proxy that has the valid certificate. `test-homeserver-check.py`
+  reverse proxy that has the valid certificate. `cargo xtask homeserver check`
   verifies against `ca.pem`, so for a public cert either skip it or verify
   with the host trust store manually.
-- On macOS, the system Python may link LibreSSL and negotiate only TLS 1.2;
-  use a Python with OpenSSL 3 (e.g. the VioletOS build venv or Homebrew
-  Python 3.12) when testing `indigo-net`'s TLS 1.3 requirement.
 
 ## Exact commands: local test homeserver
 
@@ -190,33 +189,26 @@ Run from the Indigo worktree root.
 ### Synapse (Docker image, native binary, or venv install)
 
 ```sh
-# Option A: Docker container (validated with ghcr.io/element-hq/synapse:latest
+# Option A: Docker container (validated with ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550
 # = Synapse 1.167.1; start Docker Desktop first, e.g. `open -a Docker`)
-TEST_HOMESERVER_DOCKER=1 TEST_HOMESERVER_PYTHON=$HOME/.local/bin/python3.11 \
-  ./scripts/test-homeserver-start.sh --docker --implementation synapse --name indigo-hs.test
+TEST_HOMESERVER_DOCKER=1 \
+  cargo xtask homeserver start --docker --implementation synapse --name indigo-hs.test
 
 # Option B: existing Synapse executable (synapse_homeserver on PATH or SYNAPSE_BIN=...)
-./scripts/test-homeserver-start.sh --implementation synapse --name indigo-hs.test
-
-# Option C: create build/tmp/test-homeserver/venv and pip install matrix-synapse
-# (pin with TEST_HOMESERVER_SYNAPSE_SPEC=matrix-synapse==<version> if desired;
-# current Synapse needs Python 3.10+, so point python3 at 3.11+ or run with
-# TEST_HOMESERVER_PYTHON)
-TEST_HOMESERVER_INSTALL=1 ./scripts/test-homeserver-start.sh \
-  --implementation synapse --name indigo-hs.test
+cargo xtask homeserver start --implementation synapse --name indigo-hs.test
 ```
 
 Note: `ghcr.io/matrix-org/synapse:latest` is frozen at 1.98.0 and lacks
-simplified Sliding Sync; use `ghcr.io/element-hq/synapse:latest` (or the
+simplified Sliding Sync; use `ghcr.io/element-hq/synapse:v1.167.1@sha256:7349ce7195d8154b9aa1ba683cbae695d94b8eae172819bd3b372b94f2eb0550` (or the
 venv pip install) for Sliding Sync tests. In Docker mode the state directory
 is bind-mounted at the same absolute path and Synapse listens on `0.0.0.0`
 inside the container, published only to `127.0.0.1` on the host
-(`--bind-address 0.0.0.0` is passed to prepare.py; the default remains
-`127.0.0.1` for native/venv runs). The validation record, exact config,
+(`--bind-address 0.0.0.0` is passed to `homeserver prepare`; the default remains
+`127.0.0.1` for native runs). The validation record, exact config,
 Sliding Sync verdict and classic `/sync` fallback spec are in
 [`docs/test-homeserver-validation.md`](test-homeserver-validation.md).
 
-`test-homeserver-start.sh` generates state, starts Synapse on
+`cargo xtask homeserver start` generates state, starts Synapse on
 `127.0.0.1:8008`, starts the TLS proxy on `127.0.0.1:8448`, waits for
 `/_matrix/client/versions`, registers the random throwaway account via the
 Client-Server API (`m.login.dummy`, UIA session retry handled), stores
@@ -226,7 +218,7 @@ the TLS check. It prints only non-secret paths and the mapping.
 ### Conduit
 
 ```sh
-CONDUIT_BIN=/path/to/conduit ./scripts/test-homeserver-start.sh \
+CONDUIT_BIN=/path/to/conduit cargo xtask homeserver start \
   --implementation conduit --name indigo-hs.test
 ```
 
@@ -238,22 +230,21 @@ same.
 ### Verify and stop
 
 ```sh
-# Start already ran the check; it can be rerun any time (use a Python with
-# OpenSSL 3+ for TLS 1.3; test-homeserver-start.sh picks one automatically):
-$HOME/.local/bin/python3.11 scripts/test-homeserver-check.py --state-dir build/tmp/test-homeserver
+# Start already ran the check; it can be rerun any time:
+cargo xtask homeserver check --state-dir build/tmp/test-homeserver
 # Expected lines (values never printed):
 #   check: versions status=200 tls=TLSv1.3 server_name=indigo-hs.test cert=valid
 #   check: login status=200 token=received(not printed) user_id_stored=true
 
 # Probe simplified Sliding Sync / classic sync / second device login:
-$HOME/.local/bin/python3.11 scripts/test-homeserver-probe.py --state-dir build/tmp/test-homeserver
+cargo xtask homeserver probe --state-dir build/tmp/test-homeserver
 
 # Seed a throwaway room + canary and write Stage 2 test-config.json +
 # build/tmp/test-homeserver/initfs-extra/etc/indigo/test-config.json:
-$HOME/.local/bin/python3.11 scripts/test-homeserver-test-config.py --state-dir build/tmp/test-homeserver
+cargo xtask homeserver test-config --state-dir build/tmp/test-homeserver
 
 # Stop and delete all ephemeral state (credentials, DB, certs, logs, test-config):
-./scripts/test-homeserver-stop.sh --state-dir build/tmp/test-homeserver --purge
+cargo xtask homeserver stop --state-dir build/tmp/test-homeserver --purge
 ```
 
 `test-config.json` fields are `hostname`, `username`, `password`,
@@ -296,13 +287,14 @@ VIOLETOS_DIR=$HOME/violetos-indigo-base \
 VIOLETOS_DIR=$HOME/violetos-indigo-base \
 VIOLET_NET_HOSTS="$(cat build/tmp/test-homeserver/mapping.json)" \
 VIOLET_EMULATOR_ACCEL=tcg \
-  ./run_stage1.py
+  cargo xtask stage1
 ```
 
 Notes:
 
-- `run_stage1.py` itself is unchanged and still exercises the hardcoded
-  `matrix.org` Stage 1 proof; with the mapping above and a local homeserver,
+- The Stage 1 runner (`cargo xtask stage1`) still
+  exercises the hardcoded `matrix.org` Stage 1 proof; with the mapping above and
+  a local homeserver,
   Stage 1's `indigo-net` TLS check would fail certificate validation (see TLS
   caveats above). The mapping and image trust-store path are what any
   non-hardcoded Matrix client app in the guest needs:
@@ -321,11 +313,11 @@ Notes:
 
 Keep the VPS throwaway and bounded:
 
-1. Start the homeserver on the VPS with the same script, bound to loopback:
+1. Start the homeserver on the VPS with the same xtask command, bound to loopback:
 
    ```sh
-   # on the VPS (after checking out Indigo or copying scripts/):
-   TEST_HOMESERVER_INSTALL=1 ./scripts/test-homeserver-start.sh \
+   # on the VPS (after checking out Indigo):
+   cargo xtask homeserver start \
      --implementation synapse --name test-hs.example.net
    ```
 
@@ -353,7 +345,7 @@ Keep the VPS throwaway and bounded:
 ## Validation status and limitations
 
 - Validated against a **real Synapse 1.167.1** Docker container (Python
-  3.13.18, OpenSSL 3.5.10) with Python 3.11.16 / OpenSSL 3.5.8 on the host:
+  3.13.18, OpenSSL 3.5.10) with the native Rust `xtask` homeserver flow:
   register, TLS 1.3 check, password login, simplified Sliding Sync (query
   `pos` long-poll), classic `GET /v3/sync` fallback, and a second device
   login all pass. A minimal standalone guest probe booted in QEMU AArch64
@@ -362,11 +354,11 @@ Keep the VPS throwaway and bounded:
   guest. See [`docs/test-homeserver-validation.md`](test-homeserver-validation.md)
   for exact commands, flags, outputs and the classic `/sync` fallback spec.
 - Conduit/conduwuit was not installed or validated against a real server.
-- The venv `TEST_HOMESERVER_INSTALL=1` path was not run (Docker was used).
+- The venv install path was not run (Docker was used).
 - Stage 2 `indigo-core`/`indigo-net` (with the `test-homeserver` feature) are
-  now built and run in the guest by the CP3/CP4 harnesses (`run_stage2_cp3.py`,
-  `run_stage2_cp4.py`); the standalone guest probe above was the earlier
-  proof. Stage 1 `indigo-net`'s embedded `webpki-roots` limitation remains
+  now built and run in the guest by the CP3/CP4 harnesses (`cargo xtask
+  stage2-cp3`, `cargo xtask stage2-cp4`); the standalone guest probe above was
+  the earlier proof. Stage 1 `indigo-net`'s embedded `webpki-roots` limitation remains
   true for Stage 1 builds; Stage 2 `test-homeserver` builds trust the local CA
   via `VIOLET_SSL_CERTS` + `/etc/indigo/test-config.json`.
 - CI execution of `.github/workflows/indigo-arm64-ci.yml` is unverified

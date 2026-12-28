@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hardware-in-the-loop (HIL) runner stub for the Stage 3 handset checks.
 
-The emulator journey (`tools/run_stage3_e2e.py`) cannot close Gate 3D (real
+The emulator journey (`cargo xtask stage3-e2e`) cannot close Gate 3D (real
 Wi-Fi/WPA3, radio, battery/thermal, USB Diagnostics) or full Gate 3C (handset
 touch/display/frame-budget). This stub:
 

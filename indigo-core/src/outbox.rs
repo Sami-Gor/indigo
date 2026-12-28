@@ -20,12 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use matrix_sdk_store_encryption::{EncryptedValue, StoreCipher};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::idempotency::{
-    classify_error_code, classify_http_status, new_txn_id, RetryClass,
-};
-use crate::secret::SecretString;
+use crate::idempotency::{classify_error_code, classify_http_status, new_txn_id, RetryClass};
+use crate::secret::{EncryptableBuffer, SecretString};
 
 /// Approved hard record cap.
 pub const QUEUE_MAX_RECORDS: usize = 5_000;
@@ -66,7 +64,11 @@ impl Default for QueueCaps {
 
 impl QueueCaps {
     pub fn new(max_records: usize, max_bytes: usize, max_age_ms: u64) -> Self {
-        Self { max_records, max_bytes, max_age_ms }
+        Self {
+            max_records,
+            max_bytes,
+            max_age_ms,
+        }
     }
 }
 
@@ -129,7 +131,21 @@ pub enum QueueState {
     Pending,
     InFlight,
     RetryWait,
+    /// A send attempt failed with a static reason and is explicitly retryable
+    /// (local crypto/IPC/transport failure); never auto-sent until retried.
+    Failed,
     TerminalFailed,
+}
+
+fn validate_reason(reason: &str) -> Result<(), QueueError> {
+    if reason.is_empty()
+        || reason.len() > MAX_REASON_LEN
+        || !reason.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
+        Err(QueueError::Invalid("reason"))
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,7 +232,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
             .create_new(true)
             .open(&tmp)
             .map_err(|_| QueueError::Io("tmp_open"))?;
-        f.write_all(bytes).map_err(|_| QueueError::Io("tmp_write"))?;
+        f.write_all(bytes)
+            .map_err(|_| QueueError::Io("tmp_write"))?;
         f.sync_all().map_err(|_| QueueError::Io("tmp_fsync"))?;
         drop(f);
         fs::rename(&tmp, path).map_err(|_| QueueError::Io("rename"))?;
@@ -236,7 +253,8 @@ fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, QueueError> {
     };
     let mut buf = Vec::new();
     let mut take = f.take((max as u64).saturating_add(1));
-    take.read_to_end(&mut buf).map_err(|_| QueueError::Io("read_file"))?;
+    take.read_to_end(&mut buf)
+        .map_err(|_| QueueError::Io("read_file"))?;
     if buf.len() > max {
         return Err(QueueError::Corrupt("file_too_large"));
     }
@@ -244,10 +262,12 @@ fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, QueueError> {
 }
 
 fn encrypt_record(cipher: &StoreCipher, record: &QueuedRecord) -> Result<Vec<u8>, QueueError> {
-    let mut plain = serde_json::to_vec(record).map_err(|_| QueueError::Corrupt("record_serialize"))?;
-    let enc = cipher.encrypt_value_data(std::mem::take(&mut plain));
-    plain.zeroize();
-    let enc = enc.map_err(|_| QueueError::Corrupt("record_encrypt"))?;
+    let plain = Zeroizing::new(
+        serde_json::to_vec(record).map_err(|_| QueueError::Corrupt("record_serialize"))?,
+    );
+    let enc = cipher
+        .encrypt_value_data(EncryptableBuffer(plain))
+        .map_err(|_| QueueError::Corrupt("record_encrypt"))?;
     serde_json::to_vec(&enc).map_err(|_| QueueError::Corrupt("record_wrap"))
 }
 
@@ -264,9 +284,14 @@ fn decrypt_record(cipher: &StoreCipher, bytes: &[u8]) -> Result<QueuedRecord, Qu
 
 impl OutboundQueue {
     /// Open (or create) the encrypted outbound queue under `root`, unlocking
-    /// with the Stage 2 `StoreCipher` passphrase. `InFlight` records are reset
-    /// to `Pending` on load so interrupted sends resume with the same txn_id.
-    pub fn open(root: &Path, passphrase: &SecretString, caps: QueueCaps) -> Result<Self, QueueError> {
+    /// with the Stage 2 `StoreCipher` passphrase. Orphaned `InFlight` records
+    /// are reconciled to `Pending` with the static `E_INTERRUPTED` reason on
+    /// load so interrupted sends resume with the same txn_id.
+    pub fn open(
+        root: &Path,
+        passphrase: &SecretString,
+        caps: QueueCaps,
+    ) -> Result<Self, QueueError> {
         fs::create_dir_all(root).map_err(|_| QueueError::Io("root_mkdir"))?;
         let key = key_path(root);
         let dir = records_dir(root);
@@ -281,9 +306,18 @@ impl OutboundQueue {
                     continue;
                 }
                 if let Some(stem) = name.strip_suffix(".enc") {
-                    if let Ok(id) = stem.parse::<u64>() {
-                        record_files.push((id, ent.path()));
-                    }
+                    // Only the exact canonical `{queue_id:020}.enc` name is
+                    // accepted; non-canonical numeric copies (e.g. `1.enc`)
+                    // fail closed so duplicates cannot survive a restart.
+                    let id = if stem.len() == 20 && stem.bytes().all(|b| b.is_ascii_digit()) {
+                        stem.parse::<u64>()
+                            .ok()
+                            .filter(|id| format!("{id:020}") == stem)
+                    } else {
+                        None
+                    };
+                    let id = id.ok_or(QueueError::Corrupt("record_filename"))?;
+                    record_files.push((id, ent.path()));
                 }
             }
         }
@@ -309,6 +343,9 @@ impl OutboundQueue {
                 next_id: 1,
                 total_bytes: 0,
             });
+        }
+        if record_files.len() > caps.max_records {
+            return Err(QueueError::QueueFull);
         }
         let mut key_bytes = read_bounded(&key, MAX_KEY_FILE_BYTES)?;
         let cipher = match StoreCipher::import(passphrase.as_str(), &key_bytes) {
@@ -345,21 +382,24 @@ impl OutboundQueue {
             rec_bytes.push(rec.encoded_size()?);
         }
         queue.total_bytes = rec_bytes.iter().sum();
-        queue.next_id = queue.records.iter().map(|r| r.queue_id).max().unwrap_or(0).saturating_add(1);
+        if queue.total_bytes > queue.caps.max_bytes {
+            return Err(QueueError::QueueFull);
+        }
+        queue.next_id = queue
+            .records
+            .iter()
+            .map(|r| r.queue_id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         if queue.next_id == 0 {
             queue.next_id = 1;
         }
-        let mut recovered = Vec::new();
-        for rec in &mut queue.records {
-            if rec.state == QueueState::InFlight {
-                rec.state = QueueState::Pending;
-                rec.next_attempt_at_ms = 0;
-                recovered.push(rec.clone());
-            }
-        }
-        for rec in recovered {
-            queue.write_record(&rec)?;
-        }
+        // Crash/restart recovery: an orphaned InFlight record cannot stay
+        // InFlight (it would wedge per-room FIFO). Move it back to the
+        // explicitly retryable Pending state with a static recovery reason and
+        // persist the reconciled record.
+        queue.reconcile_orphaned_in_flight("E_INTERRUPTED")?;
         Ok(queue)
     }
 
@@ -406,7 +446,11 @@ impl OutboundQueue {
     }
 
     fn oldest_created_at(&self) -> Option<u64> {
-        self.records.iter().map(|r| r.created_at_ms).min()
+        self.records
+            .iter()
+            .filter(|r| r.state != QueueState::TerminalFailed)
+            .map(|r| r.created_at_ms)
+            .min()
     }
 
     /// Enqueue a new record at `now_ms`. Enforces record, byte and age caps,
@@ -466,10 +510,17 @@ impl OutboundQueue {
             .ok_or(QueueError::NotFound)
     }
 
-    fn persist_replaced(&mut self, idx: usize, mut rec: QueuedRecord) -> Result<QueuedRecord, QueueError> {
+    fn persist_replaced(
+        &mut self,
+        idx: usize,
+        mut rec: QueuedRecord,
+    ) -> Result<QueuedRecord, QueueError> {
         let old_size = self.records[idx].encoded_size()?;
         let new_size = rec.encoded_size()?;
-        let new_total = self.total_bytes.saturating_sub(old_size).saturating_add(new_size);
+        let new_total = self
+            .total_bytes
+            .saturating_sub(old_size)
+            .saturating_add(new_size);
         if new_total > self.caps.max_bytes {
             return Err(QueueError::QueueFull);
         }
@@ -481,11 +532,18 @@ impl OutboundQueue {
     }
 
     /// Move a due head-of-room record to `InFlight`. Enforces per-room FIFO.
-    pub fn mark_in_flight(&mut self, queue_id: u64, now_ms: u64) -> Result<QueuedRecord, QueueError> {
+    pub fn mark_in_flight(
+        &mut self,
+        queue_id: u64,
+        now_ms: u64,
+    ) -> Result<QueuedRecord, QueueError> {
         let idx = self.record_index(queue_id)?;
         let rec = self.records[idx].clone();
         if rec.state == QueueState::InFlight {
             return Err(QueueError::Invalid("already_in_flight"));
+        }
+        if rec.state == QueueState::Failed {
+            return Err(QueueError::Invalid("failed"));
         }
         if rec.state == QueueState::TerminalFailed {
             return Err(QueueError::Invalid("terminal"));
@@ -502,14 +560,73 @@ impl OutboundQueue {
             return Err(QueueError::Invalid("room_order"));
         }
         let room_in_flight = self.records.iter().any(|r| {
-            r.room_id == rec.room_id && r.queue_id != rec.queue_id && r.state == QueueState::InFlight
+            r.room_id == rec.room_id
+                && r.queue_id != rec.queue_id
+                && r.state == QueueState::InFlight
         });
         if room_in_flight {
             return Err(QueueError::Invalid("room_in_flight"));
         }
         let mut updated = rec;
         updated.state = QueueState::InFlight;
+        updated.failure_reason = None;
         self.persist_replaced(idx, updated)
+    }
+
+    /// Mark a failed send attempt with a bounded static reason, moving it out
+    /// of `InFlight` (or any other non-terminal state) into `Failed`. The
+    /// record is retained for explicit retry via [`retry_failed`](Self::retry_failed).
+    pub fn mark_failed(&mut self, queue_id: u64, reason: &str) -> Result<QueuedRecord, QueueError> {
+        validate_reason(reason)?;
+        let idx = self.record_index(queue_id)?;
+        let mut rec = self.records[idx].clone();
+        if rec.state == QueueState::TerminalFailed {
+            return Err(QueueError::Invalid("terminal"));
+        }
+        rec.state = QueueState::Failed;
+        rec.failure_reason = Some(reason.to_string());
+        rec.next_attempt_at_ms = 0;
+        self.persist_replaced(idx, rec)
+    }
+
+    /// Explicit retry of a failed/retry-waiting/terminal-failed record. Reuses
+    /// the same queue id, content and txn_id (no duplicate record or message)
+    /// and makes it due at `now_ms`.
+    pub fn retry_failed(&mut self, queue_id: u64, now_ms: u64) -> Result<QueuedRecord, QueueError> {
+        let idx = self.record_index(queue_id)?;
+        let mut rec = self.records[idx].clone();
+        if !matches!(
+            rec.state,
+            QueueState::Failed | QueueState::RetryWait | QueueState::TerminalFailed
+        ) {
+            return Err(QueueError::Invalid("not_failed"));
+        }
+        rec.state = QueueState::Pending;
+        rec.failure_reason = None;
+        rec.attempt = 0;
+        rec.next_attempt_at_ms = now_ms;
+        self.persist_replaced(idx, rec)
+    }
+
+    /// Reconcile orphaned `InFlight` records (e.g. a crash mid-send or IPC
+    /// reconnect) back to `Pending` with a static reason, preserving txn_id.
+    pub fn reconcile_orphaned_in_flight(&mut self, reason: &str) -> Result<usize, QueueError> {
+        validate_reason(reason)?;
+        let ids: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|r| r.state == QueueState::InFlight)
+            .map(|r| r.queue_id)
+            .collect();
+        for queue_id in &ids {
+            let idx = self.record_index(*queue_id)?;
+            let mut rec = self.records[idx].clone();
+            rec.state = QueueState::Pending;
+            rec.failure_reason = Some(reason.to_string());
+            rec.next_attempt_at_ms = 0;
+            self.persist_replaced(idx, rec)?;
+        }
+        Ok(ids.len())
     }
 
     /// Successful send: remove the record (and its local echo entry point).
@@ -523,9 +640,14 @@ impl OutboundQueue {
         Ok(rec)
     }
 
-    /// Schedule a retryable failure. After `MAX_SEND_ATTEMPTS` retryable
-    /// failures the record becomes `TerminalFailed("E_RETRY_EXHAUSTED")`.
-    pub fn mark_retry(&mut self, queue_id: u64, now_ms: u64, delay_ms: u64) -> Result<QueuedRecord, QueueError> {
+    fn mark_retry_with_reason(
+        &mut self,
+        queue_id: u64,
+        now_ms: u64,
+        delay_ms: u64,
+        reason: &str,
+    ) -> Result<QueuedRecord, QueueError> {
+        validate_reason(reason)?;
         let idx = self.record_index(queue_id)?;
         let mut rec = self.records[idx].clone();
         rec.attempt = rec.attempt.saturating_add(1);
@@ -535,16 +657,30 @@ impl OutboundQueue {
             rec.next_attempt_at_ms = 0;
         } else {
             rec.state = QueueState::RetryWait;
+            rec.failure_reason = Some(reason.to_string());
             rec.next_attempt_at_ms = now_ms.saturating_add(delay_ms);
         }
         self.persist_replaced(idx, rec)
     }
 
+    /// Schedule a retryable failure. After `MAX_SEND_ATTEMPTS` retryable
+    /// failures the record becomes `TerminalFailed("E_RETRY_EXHAUSTED")`.
+    pub fn mark_retry(
+        &mut self,
+        queue_id: u64,
+        now_ms: u64,
+        delay_ms: u64,
+    ) -> Result<QueuedRecord, QueueError> {
+        self.mark_retry_with_reason(queue_id, now_ms, delay_ms, "E_RETRY")
+    }
+
     /// Mark a record terminal-failed with a bounded static reason code.
-    pub fn mark_terminal(&mut self, queue_id: u64, reason: &str) -> Result<QueuedRecord, QueueError> {
-        if reason.is_empty() || reason.len() > MAX_REASON_LEN || !reason.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-            return Err(QueueError::Invalid("reason"));
-        }
+    pub fn mark_terminal(
+        &mut self,
+        queue_id: u64,
+        reason: &str,
+    ) -> Result<QueuedRecord, QueueError> {
+        validate_reason(reason)?;
         let idx = self.record_index(queue_id)?;
         let mut rec = self.records[idx].clone();
         rec.state = QueueState::TerminalFailed;
@@ -556,7 +692,10 @@ impl OutboundQueue {
     /// Explicit user/operator acknowledgement of a terminal-failed record.
     pub fn clear_terminal(&mut self, queue_id: u64) -> Result<QueuedRecord, QueueError> {
         let idx = self.record_index(queue_id)?;
-        if self.records[idx].state != QueueState::TerminalFailed {
+        if !matches!(
+            self.records[idx].state,
+            QueueState::TerminalFailed | QueueState::Failed
+        ) {
             return Err(QueueError::Invalid("not_terminal"));
         }
         self.complete(queue_id)
@@ -574,6 +713,8 @@ impl OutboundQueue {
             QueueState::Pending | QueueState::RetryWait if head.next_attempt_at_ms <= now_ms => {
                 Some(head.clone())
             }
+            // `Failed` blocks later same-room records until explicitly retried
+            // or cleared, but is never left in `InFlight`.
             _ => None,
         }
     }
@@ -626,6 +767,9 @@ impl OutboundQueue {
         if rec.state == QueueState::TerminalFailed {
             return Err(QueueError::Invalid("terminal"));
         }
+        if rec.state == QueueState::Failed {
+            return Err(QueueError::Invalid("failed"));
+        }
         let class = match (http_status, error_code) {
             (Some(status), _) => classify_http_status(status),
             (None, Some(code)) => classify_error_code(code),
@@ -635,20 +779,31 @@ impl OutboundQueue {
             RetryClass::Success => {
                 let removed = self.complete(queue_id)?;
                 let _ = &rec.txn_id; // txn_id is intentionally not in the outcome/logs
-                Ok(SendOutcome::Sent { queue_id: removed.queue_id })
+                Ok(SendOutcome::Sent {
+                    queue_id: removed.queue_id,
+                })
             }
             RetryClass::AuthBlocked => {
                 let mut updated = rec;
                 updated.state = QueueState::Pending;
+                updated.failure_reason = Some("E_AUTH_REQUIRED".to_string());
                 updated.next_attempt_at_ms = 0;
                 self.persist_replaced(idx, updated)?;
                 Ok(SendOutcome::AuthBlocked { queue_id })
             }
             RetryClass::Retryable => {
                 let capped = delay_ms.min(RETRY_DELAY_CAP_MS);
-                let updated = self.mark_retry(queue_id, now_ms, capped)?;
+                let reason = match (http_status, error_code) {
+                    (Some(_), _) => "E_HTTP_RETRY",
+                    (None, Some(code)) if validate_reason(code).is_ok() => code,
+                    _ => "E_RETRY",
+                };
+                let updated = self.mark_retry_with_reason(queue_id, now_ms, capped, reason)?;
                 if updated.state == QueueState::TerminalFailed {
-                    Ok(SendOutcome::TerminalFailed { queue_id, reason: "E_RETRY_EXHAUSTED" })
+                    Ok(SendOutcome::TerminalFailed {
+                        queue_id,
+                        reason: "E_RETRY_EXHAUSTED",
+                    })
                 } else {
                     Ok(SendOutcome::RetryScheduled {
                         queue_id,
@@ -676,15 +831,22 @@ impl OutboundQueue {
 /// Result of applying one send outcome to a queue record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
-    Sent { queue_id: u64 },
+    Sent {
+        queue_id: u64,
+    },
     RetryScheduled {
         queue_id: u64,
         attempt: u16,
         delay_ms: u64,
         next_attempt_at_ms: u64,
     },
-    AuthBlocked { queue_id: u64 },
-    TerminalFailed { queue_id: u64, reason: &'static str },
+    AuthBlocked {
+        queue_id: u64,
+    },
+    TerminalFailed {
+        queue_id: u64,
+        reason: &'static str,
+    },
 }
 
 #[cfg(test)]
@@ -694,8 +856,12 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(tag: &str) -> PathBuf {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let p = std::env::temp_dir().join(format!("indigo-outbox-{tag}-{}-{n}", std::process::id()));
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p =
+            std::env::temp_dir().join(format!("indigo-outbox-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&p).unwrap();
         p
     }
@@ -704,8 +870,20 @@ mod tests {
         SecretString::new("indigo-stage3-queue-passphrase", 256).unwrap()
     }
 
-    fn enqueue(q: &mut OutboundQueue, room: &str, body: &str, txn: &str, now: u64) -> Result<QueuedRecord, QueueError> {
-        q.enqueue_at(room, "m.room.message", json!({"msgtype": "m.text", "body": body}), txn, now)
+    fn enqueue(
+        q: &mut OutboundQueue,
+        room: &str,
+        body: &str,
+        txn: &str,
+        now: u64,
+    ) -> Result<QueuedRecord, QueueError> {
+        q.enqueue_at(
+            room,
+            "m.room.message",
+            json!({"msgtype": "m.text", "body": body}),
+            txn,
+            now,
+        )
     }
 
     #[test]
@@ -731,14 +909,21 @@ mod tests {
         q = OutboundQueue::open(&root, &pass(), caps).unwrap();
         let a = enqueue(&mut q, "!room:example.test", "a", "txn-a", 10).unwrap();
         let _b = enqueue(&mut q, "!room:example.test", "b", "txn-b", 10).unwrap();
-        assert!(matches!(enqueue(&mut q, "!room:example.test", "c", "txn-c", 10), Err(QueueError::QueueFull)));
+        assert!(matches!(
+            enqueue(&mut q, "!room:example.test", "c", "txn-c", 10),
+            Err(QueueError::QueueFull)
+        ));
         assert_eq!(q.len(), 2);
         assert!(q.get(a.queue_id).is_some());
         // Byte cap.
         let root2 = temp_root("bytes");
-        let mut q2 = OutboundQueue::open(&root2, &pass(), QueueCaps::new(100, 400, 1_000_000)).unwrap();
+        let mut q2 =
+            OutboundQueue::open(&root2, &pass(), QueueCaps::new(100, 400, 1_000_000)).unwrap();
         let first = enqueue(&mut q2, "!r:example.test", &"x".repeat(100), "txn-1", 0).unwrap();
-        assert!(matches!(enqueue(&mut q2, "!r:example.test", &"y".repeat(400), "txn-2", 0), Err(QueueError::QueueFull)));
+        assert!(matches!(
+            enqueue(&mut q2, "!r:example.test", &"y".repeat(400), "txn-2", 0),
+            Err(QueueError::QueueFull)
+        ));
         assert_eq!(q2.len(), 1);
         assert!(q2.get(first.queue_id).is_some());
         // Age cap (and the approved 7-day boundary).
@@ -746,10 +931,19 @@ mod tests {
         let mut q3 = OutboundQueue::open(&root3, &pass(), QueueCaps::default()).unwrap();
         let old = enqueue(&mut q3, "!r:example.test", "old", "txn-old", 1_000).unwrap();
         assert!(matches!(
-            enqueue(&mut q3, "!r:example.test", "new", "txn-new", 1_000 + QUEUE_MAX_AGE_MS),
+            enqueue(
+                &mut q3,
+                "!r:example.test",
+                "new",
+                "txn-new",
+                1_000 + QUEUE_MAX_AGE_MS
+            ),
             Err(QueueError::QueueFull)
         ));
-        assert!(q3.get(old.queue_id).is_some(), "unsent record must not be evicted");
+        assert!(
+            q3.get(old.queue_id).is_some(),
+            "unsent record must not be evicted"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
         let _ = fs::remove_dir_all(&root3);
@@ -773,7 +967,10 @@ mod tests {
         }
         // Wrong passphrase fails closed.
         let bad = SecretString::new("wrong-passphrase", 256).unwrap();
-        assert!(matches!(OutboundQueue::open(&root, &bad, QueueCaps::default()), Err(QueueError::Unlock(_))));
+        assert!(matches!(
+            OutboundQueue::open(&root, &bad, QueueCaps::default()),
+            Err(QueueError::Unlock(_))
+        ));
         // Raw files contain no plaintext body, room id or txn id.
         let mut stack = vec![root.clone()];
         let mut scanned = 0;
@@ -786,7 +983,11 @@ mod tests {
                     let bytes = fs::read(&p).unwrap();
                     scanned += 1;
                     for needle in [canary.as_bytes(), b"!secret-room", txn.as_bytes()] {
-                        assert!(!bytes.windows(needle.len()).any(|w| w == needle), "plaintext found in {:?}", p);
+                        assert!(
+                            !bytes.windows(needle.len()).any(|w| w == needle),
+                            "plaintext found in {:?}",
+                            p
+                        );
                     }
                 }
             }
@@ -814,11 +1015,20 @@ mod tests {
         // Head of room A in flight blocks a2, but room B is independent.
         assert!(q.next_due_for_room("!a:example.test", 10).is_none());
         assert_eq!(q.next_due(10).unwrap().queue_id, b1.queue_id);
-        assert_eq!(q.next_due_for_room("!b:example.test", 10).unwrap().queue_id, b1.queue_id);
+        assert_eq!(
+            q.next_due_for_room("!b:example.test", 10).unwrap().queue_id,
+            b1.queue_id
+        );
         // Cannot mark a2 in flight before a1 completes.
-        assert!(matches!(q.mark_in_flight(a2.queue_id, 10), Err(QueueError::Invalid("room_order")) | Err(QueueError::Invalid("room_in_flight"))));
+        assert!(matches!(
+            q.mark_in_flight(a2.queue_id, 10),
+            Err(QueueError::Invalid("room_order")) | Err(QueueError::Invalid("room_in_flight"))
+        ));
         q.complete(a1.queue_id).unwrap();
-        assert_eq!(q.next_due_for_room("!a:example.test", 10).unwrap().queue_id, a2.queue_id);
+        assert_eq!(
+            q.next_due_for_room("!a:example.test", 10).unwrap().queue_id,
+            a2.queue_id
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -850,7 +1060,10 @@ mod tests {
         assert_eq!(r2.state, QueueState::TerminalFailed);
         assert_eq!(r2.failure_reason.as_deref(), Some("E_BAD_REQUEST"));
         // Terminal record is retained and blocks explicit clear until asked.
-        assert!(matches!(q.mark_in_flight(id2, 1000), Err(QueueError::Invalid("terminal"))));
+        assert!(matches!(
+            q.mark_in_flight(id2, 1000),
+            Err(QueueError::Invalid("terminal"))
+        ));
         q.clear_terminal(id2).unwrap();
         assert!(q.get(id2).is_none());
         let _ = fs::remove_dir_all(&root);
@@ -863,13 +1076,20 @@ mod tests {
         {
             let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
             let rec = q
-                .enqueue_new("!r:example.test", "m.room.message", json!({"body": "hello"}), 10)
+                .enqueue_new(
+                    "!r:example.test",
+                    "m.room.message",
+                    json!({"body": "hello"}),
+                    10,
+                )
                 .unwrap();
             assert!(crate::idempotency::is_valid_txn_id(&rec.txn_id));
             qid = rec.queue_id;
             txn = rec.txn_id.clone();
             q.mark_in_flight(qid, 10).unwrap();
-            let outcome = q.apply_send_outcome(qid, 20, Some(503), None, 1_500).unwrap();
+            let outcome = q
+                .apply_send_outcome(qid, 20, Some(503), None, 1_500)
+                .unwrap();
             assert_eq!(
                 outcome,
                 SendOutcome::RetryScheduled {
@@ -887,8 +1107,13 @@ mod tests {
         assert_eq!(rec.attempt, 1);
         // Mark due and retry again: same txn_id is retained.
         q.mark_in_flight(qid, 1_520).unwrap();
-        let out = q.apply_send_outcome(qid, 1_600, None, Some("E_CONNECT"), 2_000).unwrap();
-        assert!(matches!(out, SendOutcome::RetryScheduled { attempt: 2, .. }));
+        let out = q
+            .apply_send_outcome(qid, 1_600, None, Some("E_CONNECT"), 2_000)
+            .unwrap();
+        assert!(matches!(
+            out,
+            SendOutcome::RetryScheduled { attempt: 2, .. }
+        ));
         assert_eq!(q.get(qid).unwrap().txn_id, txn);
         let _ = fs::remove_dir_all(&root);
     }
@@ -898,13 +1123,22 @@ mod tests {
         let root = temp_root("outcomes");
         let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
         // Retryable 5xx with an oversized delay is capped at 15 min.
-        let r = q.enqueue_new("!r:example.test", "m.room.message", json!({"body": "x"}), 0).unwrap();
+        let r = q
+            .enqueue_new("!r:example.test", "m.room.message", json!({"body": "x"}), 0)
+            .unwrap();
         let mut now = 0u64;
         for attempt in 1..MAX_SEND_ATTEMPTS {
             q.mark_in_flight(r.queue_id, now).unwrap();
-            let out = q.apply_send_outcome(r.queue_id, now, Some(500), None, 10_000_000).unwrap();
+            let out = q
+                .apply_send_outcome(r.queue_id, now, Some(500), None, 10_000_000)
+                .unwrap();
             match out {
-                SendOutcome::RetryScheduled { attempt: a, delay_ms, next_attempt_at_ms, .. } => {
+                SendOutcome::RetryScheduled {
+                    attempt: a,
+                    delay_ms,
+                    next_attempt_at_ms,
+                    ..
+                } => {
                     assert_eq!(a, attempt);
                     assert_eq!(delay_ms, RETRY_DELAY_CAP_MS);
                     assert_eq!(next_attempt_at_ms, now + RETRY_DELAY_CAP_MS);
@@ -914,10 +1148,15 @@ mod tests {
             }
         }
         q.mark_in_flight(r.queue_id, now).unwrap();
-        let out = q.apply_send_outcome(r.queue_id, now, Some(429), None, 10_000_000).unwrap();
+        let out = q
+            .apply_send_outcome(r.queue_id, now, Some(429), None, 10_000_000)
+            .unwrap();
         assert_eq!(
             out,
-            SendOutcome::TerminalFailed { queue_id: r.queue_id, reason: "E_RETRY_EXHAUSTED" }
+            SendOutcome::TerminalFailed {
+                queue_id: r.queue_id,
+                reason: "E_RETRY_EXHAUSTED"
+            }
         );
         let rec = q.get(r.queue_id).unwrap();
         assert_eq!(rec.state, QueueState::TerminalFailed);
@@ -928,19 +1167,33 @@ mod tests {
         ));
 
         // Terminal 4xx is marked failed and never retried.
-        let term = q.enqueue_new("!t:example.test", "m.room.message", json!({"body": "y"}), 0).unwrap();
+        let term = q
+            .enqueue_new("!t:example.test", "m.room.message", json!({"body": "y"}), 0)
+            .unwrap();
         assert_eq!(
-            q.apply_send_outcome(term.queue_id, now, Some(400), None, 0).unwrap(),
-            SendOutcome::TerminalFailed { queue_id: term.queue_id, reason: "E_BAD_REQUEST" }
+            q.apply_send_outcome(term.queue_id, now, Some(400), None, 0)
+                .unwrap(),
+            SendOutcome::TerminalFailed {
+                queue_id: term.queue_id,
+                reason: "E_BAD_REQUEST"
+            }
         );
-        assert_eq!(q.get(term.queue_id).unwrap().state, QueueState::TerminalFailed);
+        assert_eq!(
+            q.get(term.queue_id).unwrap().state,
+            QueueState::TerminalFailed
+        );
 
         // Auth-blocked 401 pauses without consuming an attempt or txn_id.
-        let auth = q.enqueue_new("!a:example.test", "m.room.message", json!({"body": "z"}), 0).unwrap();
+        let auth = q
+            .enqueue_new("!a:example.test", "m.room.message", json!({"body": "z"}), 0)
+            .unwrap();
         q.mark_in_flight(auth.queue_id, 0).unwrap();
         assert_eq!(
-            q.apply_send_outcome(auth.queue_id, 10, Some(401), None, 0).unwrap(),
-            SendOutcome::AuthBlocked { queue_id: auth.queue_id }
+            q.apply_send_outcome(auth.queue_id, 10, Some(401), None, 0)
+                .unwrap(),
+            SendOutcome::AuthBlocked {
+                queue_id: auth.queue_id
+            }
         );
         let a = q.get(auth.queue_id).unwrap();
         assert_eq!(a.state, QueueState::Pending);
@@ -950,8 +1203,11 @@ mod tests {
         // 2xx removes the record exactly once.
         q.mark_in_flight(auth.queue_id, 20).unwrap();
         assert_eq!(
-            q.apply_send_outcome(auth.queue_id, 30, Some(200), None, 0).unwrap(),
-            SendOutcome::Sent { queue_id: auth.queue_id }
+            q.apply_send_outcome(auth.queue_id, 30, Some(200), None, 0)
+                .unwrap(),
+            SendOutcome::Sent {
+                queue_id: auth.queue_id
+            }
         );
         assert!(q.get(auth.queue_id).is_none());
         assert!(matches!(
@@ -959,5 +1215,203 @@ mod tests {
             Err(QueueError::NotFound)
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_send_transitions_in_flight_to_failed_with_static_reason_not_sent() {
+        let root = temp_root("failed-state");
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let rec = enqueue(
+            &mut q,
+            "!failed:example.test",
+            "payload",
+            "txn-failed-1",
+            10,
+        )
+        .unwrap();
+        assert_eq!(rec.state, QueueState::Pending);
+        q.mark_in_flight(rec.queue_id, 10).unwrap();
+        let failed = q.mark_failed(rec.queue_id, "E_SEND_ENCRYPT").unwrap();
+        assert_eq!(failed.state, QueueState::Failed);
+        assert_eq!(failed.failure_reason.as_deref(), Some("E_SEND_ENCRYPT"));
+        let stored = q.get(rec.queue_id).unwrap();
+        assert_eq!(stored.state, QueueState::Failed);
+        assert_ne!(stored.state, QueueState::InFlight);
+        assert_ne!(stored.state, QueueState::TerminalFailed);
+        assert!(q.next_due(100).is_none(), "Failed record is not auto-sent");
+        assert!(matches!(
+            q.apply_send_outcome(rec.queue_id, 100, Some(200), None, 0),
+            Err(QueueError::Invalid("failed"))
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn successful_send_transitions_pending_in_flight_sent_and_reports_success() {
+        let root = temp_root("sent-state");
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let rec = enqueue(&mut q, "!ok:example.test", "payload", "txn-ok-1", 10).unwrap();
+        assert_eq!(rec.state, QueueState::Pending);
+        let inflight = q.mark_in_flight(rec.queue_id, 10).unwrap();
+        assert_eq!(inflight.state, QueueState::InFlight);
+        let outcome = q
+            .apply_send_outcome(rec.queue_id, 20, Some(200), None, 0)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            SendOutcome::Sent {
+                queue_id: rec.queue_id
+            }
+        );
+        assert!(q.get(rec.queue_id).is_none());
+        assert!(q.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphaned_in_flight_entry_is_recovered_out_of_in_flight_on_reload() {
+        let root = temp_root("orphan-reload");
+        let txn = "22222222-3333-4444-8555-666666666666";
+        let qid;
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            let rec = enqueue(&mut q, "!orphan:example.test", "payload", txn, 10).unwrap();
+            qid = rec.queue_id;
+            q.mark_in_flight(qid, 10).unwrap();
+            assert_eq!(q.get(qid).unwrap().state, QueueState::InFlight);
+        }
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let rec = q.get(qid).unwrap();
+        assert_eq!(rec.state, QueueState::Pending);
+        assert_eq!(rec.failure_reason.as_deref(), Some("E_INTERRUPTED"));
+        assert_eq!(rec.txn_id, txn);
+        assert_eq!(rec.next_attempt_at_ms, 0);
+        assert_eq!(q.reconcile_orphaned_in_flight("E_INTERRUPTED").unwrap(), 0);
+        assert_eq!(q.next_due(10).unwrap().queue_id, qid);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retrying_failed_entry_works_cleanly_without_duplicating_messages() {
+        let root = temp_root("retry-failed");
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let rec = enqueue(&mut q, "!retry:example.test", "payload", "txn-retry-1", 10).unwrap();
+        q.mark_in_flight(rec.queue_id, 10).unwrap();
+        q.mark_failed(rec.queue_id, "E_SEND_IPC").unwrap();
+        let retried = q.retry_failed(rec.queue_id, 100).unwrap();
+        assert_eq!(retried.state, QueueState::Pending);
+        assert_eq!(retried.failure_reason, None);
+        assert_eq!(retried.queue_id, rec.queue_id);
+        assert_eq!(retried.txn_id, rec.txn_id);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.next_due(100).unwrap().queue_id, rec.queue_id);
+        q.mark_in_flight(rec.queue_id, 100).unwrap();
+        assert_eq!(
+            q.apply_send_outcome(rec.queue_id, 110, Some(200), None, 0)
+                .unwrap(),
+            SendOutcome::Sent {
+                queue_id: rec.queue_id
+            }
+        );
+        assert!(q.is_empty());
+        // Reopen: no duplicate record or replay after completion.
+        drop(q);
+        let q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        assert!(q.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_enforces_record_and_byte_caps_on_persisted_records() {
+        let root = temp_root("open-caps");
+        let total: usize;
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q, "!r:example.test", "a", "txn-a", 10).unwrap();
+            enqueue(&mut q, "!r:example.test", "b", "txn-b", 10).unwrap();
+            total = q.total_bytes();
+        }
+        // Over the persisted record cap fails closed.
+        assert!(matches!(
+            OutboundQueue::open(
+                &root,
+                &pass(),
+                QueueCaps::new(1, QUEUE_MAX_BYTES, QUEUE_MAX_AGE_MS)
+            ),
+            Err(QueueError::QueueFull)
+        ));
+        // Over the persisted byte cap fails closed.
+        assert!(matches!(
+            OutboundQueue::open(
+                &root,
+                &pass(),
+                QueueCaps::new(10, total.saturating_sub(1), QUEUE_MAX_AGE_MS)
+            ),
+            Err(QueueError::QueueFull)
+        ));
+        // Opening exactly at the caps succeeds.
+        let q = OutboundQueue::open(&root, &pass(), QueueCaps::new(2, total, QUEUE_MAX_AGE_MS))
+            .unwrap();
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.total_bytes(), total);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_rejects_non_canonical_record_filenames() {
+        let root = temp_root("canonical-name");
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q, "!r:example.test", "a", "txn-a", 10).unwrap();
+        }
+        let dir = records_dir(&root);
+        let canonical = record_path(&dir, 1);
+        assert!(canonical.exists());
+        for bad_name in ["1.enc", "0000000000000000001.enc", "+1.enc"] {
+            let duplicate = dir.join(bad_name);
+            fs::copy(&canonical, &duplicate).unwrap();
+            assert!(matches!(
+                OutboundQueue::open(&root, &pass(), QueueCaps::default()),
+                Err(QueueError::Corrupt("record_filename"))
+            ));
+            fs::remove_file(&duplicate).unwrap();
+        }
+        // Canonical records alone still open normally.
+        let q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        assert_eq!(q.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn terminal_failed_oldest_record_does_not_block_age_cap_across_restart() {
+        let root = temp_root("age-terminal-restart");
+        let pending_root = temp_root("age-pending-restart");
+        let base = 1_700_000_000_000u64;
+        {
+            let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+            let rec = enqueue(&mut q, "!r:example.test", "old", "txn-old", base).unwrap();
+            q.mark_in_flight(rec.queue_id, base).unwrap();
+            q.apply_send_outcome(rec.queue_id, base + 1, Some(400), None, 0)
+                .unwrap();
+            assert_eq!(
+                q.get(rec.queue_id).unwrap().state,
+                QueueState::TerminalFailed
+            );
+            let mut q2 = OutboundQueue::open(&pending_root, &pass(), QueueCaps::default()).unwrap();
+            enqueue(&mut q2, "!r2:example.test", "old", "txn-old2", base).unwrap();
+        }
+        let later = base + QUEUE_MAX_AGE_MS + 1;
+        // Terminal-failed records no longer count as the oldest for the age cap.
+        let mut q = OutboundQueue::open(&root, &pass(), QueueCaps::default()).unwrap();
+        let fresh = enqueue(&mut q, "!r:example.test", "new", "txn-new", later).unwrap();
+        assert_eq!(fresh.state, QueueState::Pending);
+        // A pending oldest record still enforces the age cap after restart.
+        let mut q2 = OutboundQueue::open(&pending_root, &pass(), QueueCaps::default()).unwrap();
+        assert!(matches!(
+            enqueue(&mut q2, "!r2:example.test", "new", "txn-new2", later),
+            Err(QueueError::QueueFull)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&pending_root);
     }
 }

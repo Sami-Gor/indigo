@@ -12,7 +12,7 @@ name: Indigo ARM64 CI
 # 262b9f2ac2a462dc34b758f72cc566b5e422dd0c) into $RUNNER_TEMP/violetos,
 # outside the Indigo workspace, so the Indigo checkout stays unmodified.
 # This workflow uses only public sources and no repository secrets; the test
-# homeserver scripts (scripts/test-homeserver-*) are deliberately not run in CI.
+# local test-homeserver flow (cargo xtask homeserver ...) is deliberately not run in CI.
 on:
   pull_request:
   push:
@@ -91,7 +91,7 @@ jobs:
           diff -u "$core" "$net" || true
           exit 1
       - name: Check indigo-core stays offline
-        run: bash tools/check_core_offline.sh
+        run: cargo xtask check-core-offline
       - name: indigo-ui tests (M1 band/render + M3 input hooks)
         run: cargo test --locked -p indigo-ui
       - name: cargo test
@@ -124,6 +124,7 @@ jobs:
           cargo clippy --locked -p indigo-core --all-targets -- -D warnings
           cargo clippy --locked -p indigo-net  --all-targets -- -D warnings
           cargo clippy --locked -p indigo-ui   --all-targets -- -D warnings
+          cargo clippy --locked -p xtask       --all-targets -- -D warnings
 
   violetos-test-unit:
     name: VioletOS make test-unit (ARM64 Linux)

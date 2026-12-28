@@ -1,18 +1,19 @@
-//! Stage 2 CP4 host live check, ported from
-//! scripts/test-homeserver-cp4-verify.py. Kept behaviour-identical to the
-//! Python script, which stays in place.
+//! Stage 2 CP4 host live check (`cargo xtask homeserver cp4-verify`).
 
 use std::path::PathBuf;
 use std::process::exit;
 
 use serde_json::Value;
 
-use crate::cp3::{ca_of, exc_name, key, load_state, or_empty_str, parse_or_die, parse_state_timeout, py_str, request, tls_port_of};
+use crate::cp3::{
+    ca_of, exc_name, key, load_state, or_empty_str, parse_or_die, parse_state_timeout, py_str,
+    request, tls_port_of,
+};
 use crate::tlshttp;
 
-const USAGE: &str = "usage: test-homeserver-cp4-verify.py [-h] --state-dir STATE_DIR\n                                     [--timeout TIMEOUT]";
+const USAGE: &str = "usage: cargo xtask homeserver cp4-verify [-h] --state-dir STATE_DIR\n                                     [--timeout TIMEOUT]";
 
-const HELP: &str = "usage: test-homeserver-cp4-verify.py [-h] --state-dir STATE_DIR\n                                     [--timeout TIMEOUT]\n\nStage 2 CP4 host live check against the local throwaway test homeserver.\n\nOver TLS (SNI + hostname verification against the generated ca.pem) via the\nsame proxy name the guest uses (127.0.0.1:<tls-port>), with the throwaway\naccount from <state>/test-config.json:\n\n  1. POST /_matrix/client/v3/login                 (password login -> token)\n  2. GET  /_matrix/client/v3/sync?timeout=0&filter=...  (initial minimal sync)\n  3. GET  /_matrix/client/v3/sync?since=<next_batch>&timeout=0 (incremental)\n  4. POST /_matrix/client/v3/keys/query             (device + cross-signing keys)\n\nPrints only statuses and booleans; never prints the password, access token,\nresponse bodies, or message bodies.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
+const HELP: &str = "usage: cargo xtask homeserver cp4-verify [-h] --state-dir STATE_DIR\n                                     [--timeout TIMEOUT]\n\nStage 2 CP4 host live check against the local throwaway test homeserver.\n\nOver TLS (SNI + hostname verification against the generated ca.pem) via the\nsame proxy name the guest uses (127.0.0.1:<tls-port>), with the throwaway\naccount from <state>/test-config.json:\n\n  1. POST /_matrix/client/v3/login                 (password login -> token)\n  2. GET  /_matrix/client/v3/sync?timeout=0&filter=...  (initial minimal sync)\n  3. GET  /_matrix/client/v3/sync?since=<next_batch>&timeout=0 (incremental)\n  4. POST /_matrix/client/v3/keys/query             (device + cross-signing keys)\n\nPrints only statuses and booleans; never prints the password, access token,\nresponse bodies, or message bodies.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --state-dir STATE_DIR\n  --timeout TIMEOUT\n";
 
 const UA: &str = "indigo-test-homeserver-cp4/1";
 
@@ -22,7 +23,11 @@ fn fail(msg: &str) -> ! {
 }
 
 fn tf(b: bool) -> &'static str {
-    if b { "true" } else { "false" }
+    if b {
+        "true"
+    } else {
+        "false"
+    }
 }
 
 /// urllib.parse.quote(s, safe=""): keeps letters, digits, '_', '.', '-', '~'.
@@ -30,7 +35,9 @@ fn quote(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -42,7 +49,8 @@ fn b(v: bool) -> &'static str {
 }
 
 pub fn cp4_verify(args: &[String]) {
-    let (state_dir, timeout) = parse_state_timeout(args, "test-homeserver-cp4-verify.py", USAGE, HELP, 15.0);
+    let (state_dir, timeout) =
+        parse_state_timeout(args, "cargo xtask homeserver cp4-verify", USAGE, HELP, 15.0);
     let state = PathBuf::from(state_dir);
     let (cfgj, creds) = load_state(&state, "cp4-verify");
     let server_name = py_str(key(&cfgj, "hostname"));
@@ -63,7 +71,17 @@ pub fn cp4_verify(args: &[String]) {
         "password": key(&cfgj, "password").clone(),
         "initial_device_display_name": "indigo-cp4-verify",
     });
-    let r = match request(&cfg, tls_port, &server_name, "POST", "/_matrix/client/v3/login", Some(&login), None, UA, timeout) {
+    let r = match request(
+        &cfg,
+        tls_port,
+        &server_name,
+        "POST",
+        "/_matrix/client/v3/login",
+        Some(&login),
+        None,
+        UA,
+        timeout,
+    ) {
         Ok(r) => r,
         Err(e) => fail(&format!("TLS login failed: {}", exc_name(&e))),
     };
@@ -76,7 +94,10 @@ pub fn cp4_verify(args: &[String]) {
     if token.is_empty() || user_id.is_empty() {
         fail("login response missing token/user");
     }
-    println!("cp4-verify: login status=200 tls={} token_redacted=true", r.tls_version);
+    println!(
+        "cp4-verify: login status=200 tls={} token_redacted=true",
+        r.tls_version
+    );
 
     // 2. Initial minimal /sync.
     let minimal_filter = serde_json::json!({
@@ -130,7 +151,10 @@ pub fn cp4_verify(args: &[String]) {
         tls_port,
         &server_name,
         "GET",
-        &format!("/_matrix/client/v3/sync?timeout=0&since={}", quote(&next_batch)),
+        &format!(
+            "/_matrix/client/v3/sync?timeout=0&since={}",
+            quote(&next_batch)
+        ),
         None,
         Some(&token),
         UA,
@@ -147,11 +171,24 @@ pub fn cp4_verify(args: &[String]) {
     if inc_next.is_empty() {
         fail("incremental sync has no next_batch");
     }
-    println!("cp4-verify: sync_incremental status=200 tls={} since_used=true next_batch_present=true", r.tls_version);
+    println!(
+        "cp4-verify: sync_incremental status=200 tls={} since_used=true next_batch_present=true",
+        r.tls_version
+    );
 
     // 4. keys/query for our own user (device keys + cross-signing).
     let body = serde_json::json!({"device_keys": {user_id.clone(): []}, "timeout": 5000});
-    let r = match request(&cfg, tls_port, &server_name, "POST", "/_matrix/client/v3/keys/query", Some(&body), Some(&token), UA, timeout) {
+    let r = match request(
+        &cfg,
+        tls_port,
+        &server_name,
+        "POST",
+        "/_matrix/client/v3/keys/query",
+        Some(&body),
+        Some(&token),
+        UA,
+        timeout,
+    ) {
         Ok(r) => r,
         Err(e) => fail(&format!("TLS keys/query failed: {}", exc_name(&e))),
     };
@@ -176,7 +213,10 @@ pub fn cp4_verify(args: &[String]) {
     };
     // Cross-signing key sections may be present (and possibly empty for a
     // throwaway account without cross-signing set up).
-    let cross_signing_sections = ["master_keys", "self_signing_keys", "user_signing_keys"].iter().filter(|k| kq.get(**k).is_some()).count();
+    let cross_signing_sections = ["master_keys", "self_signing_keys", "user_signing_keys"]
+        .iter()
+        .filter(|k| kq.get(**k).is_some())
+        .count();
     println!(
         "cp4-verify: keys_query status=200 tls={} device_keys_present={} devices={} cross_signing_sections={}",
         r.tls_version,

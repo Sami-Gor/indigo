@@ -1,11 +1,10 @@
 # VioletOS prerequisites for Indigo (Phase 1 drafts — historical)
 
 Two draft prerequisites derived from the Stage 0 blockers. This directory is
-a **historical design record** as of the Stage 0 baseline (Indigo commit
-`a6db953d2f7d1d9ac29f45aee787e24ea330fc59`, VioletOS pin
+a **historical design record** as of the Stage 0 baseline (Indigo baseline: pre-rewrite commit, no longer available, VioletOS pin
 `d9f0570444750935f523c82b4be00dde09140e4e`). Both prerequisites were
 subsequently implemented in VioletOS pin `262b9f2a`; Stage 1 and Stage 2 are
-complete (Stage 2 through CP4 at `main` `a9e9a5f` — see `README.md`). At the
+complete (Stage 2 through CP4 at `main` `8088c7fa736e2cffb98214be139acda637cef84f` — see `README.md`). At the
 time of these drafts, no Matrix identity keys were generated and Stage 1 had
 not yet begun.
 

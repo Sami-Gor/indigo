@@ -12,8 +12,28 @@ path_re='(^|[^A-Za-z0-9._/-])/(Users|home)/[^/[:space:]]+|[A-Za-z]:\\Users\\[^\\
 # before the leading slash, plus the macOS private-var temp root and the
 # Windows user-profile path. `[/]` keeps this file from matching itself.
 bin_path_re='(^|[^A-Za-z0-9._/-])/(Users|home)/[^/[:space:]]+/|(^|[^A-Za-z0-9._/-])/private/var[/]|[A-Za-z]:\\Users\\'
-secret_re='(BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-|sk-[A-Za-z0-9]{20,})'
-name_re='(^|/)(\.env|id_rsa|id_ed25519|credentials|secrets?|tokens?|\.npmrc|\.pypirc|\.netrc)$'
+secret_re='(-----BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|BEGIN (RSA|OPENSSH|EC|DSA) PRIVATE KEY|BEGIN (ENCRYPTED )?PRIVATE KEY($|[[:space:]])|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-|sk-[A-Za-z0-9]{20,})'
+name_re='(^|/)(\.env(\.[A-Za-z0-9_.-]+)?|.*\.pem|.*\.key|id_rsa(\.[A-Za-z0-9]+)?|id_ed25519(\.[A-Za-z0-9]+)?|credentials|secrets?|tokens?|\.npmrc|\.pypirc|\.netrc)$'
+binary_re="$secret_re|$path_re|$bin_path_re"
+
+# Scan NUL-stripped content so UTF-16 (LE/BE) text and files git treats as
+# binary (skipped by `git grep -I`) are also checked for secrets and home
+# paths. Only the filename is reported; binary content is never dumped.
+scan_normalized_path() {
+  local f="$1"
+  if tr -d '\000' < "$f" | LC_ALL=C grep -aE "$binary_re" >/dev/null; then
+    echo "$f: secret or home-path match in binary/UTF-16 content"
+    fail=1
+  fi
+}
+
+scan_normalized_blob() {
+  local spec="$1" label="$2"
+  if git cat-file blob "$spec" | tr -d '\000' | LC_ALL=C grep -aE "$binary_re" >/dev/null; then
+    echo "$label: secret or home-path match in binary/UTF-16 content"
+    fail=1
+  fi
+}
 
 scan_tree() {
   echo "== absolute home paths =="
@@ -56,6 +76,13 @@ scan_tree() {
       fi
     done < <(git ls-files)
   fi
+
+  echo "== binary / UTF-16 secret and home-path scan =="
+  local bf
+  while IFS= read -r -d '' bf; do
+    [ -f "$bf" ] || continue
+    scan_normalized_path "$bf"
+  done < <(git ls-files -z)
 }
 
 scan_staged() {
@@ -70,6 +97,12 @@ scan_staged() {
   echo "== staged suspicious filenames =="
   git diff --cached --name-only --diff-filter=ACMR | grep -Ei "$name_re" || true
   if git diff --cached --name-only --diff-filter=ACMR | grep -qEi "$name_re"; then fail=1; fi
+
+  echo "== staged binary / UTF-16 secret and home-path scan =="
+  local sf
+  while IFS= read -r -d '' sf; do
+    scan_normalized_blob ":$sf" "$sf"
+  done < <(git diff --cached --name-only --diff-filter=ACMR -z)
 }
 
 scan_range() {
@@ -80,6 +113,12 @@ scan_range() {
   echo "== delta secret-shaped strings =="
   git diff -U0 "$base"...HEAD | grep -E '^\+' | grep -nEI "$secret_re" || true
   if git diff -U0 "$base"...HEAD | grep -E '^\+' | grep -qEI "$secret_re"; then fail=1; fi
+
+  echo "== delta binary / UTF-16 secret and home-path scan =="
+  local rf
+  while IFS= read -r -d '' rf; do
+    scan_normalized_blob "HEAD:$rf" "$rf"
+  done < <(git diff --name-only --diff-filter=ACMR -z "$base"...HEAD)
 }
 
 case "$mode" in

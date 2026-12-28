@@ -1,0 +1,3 @@
+caps:
+ipc: connect indigo-core
+why: Render sanitized ViewModels and emit typed commands (no network, keys or /data)

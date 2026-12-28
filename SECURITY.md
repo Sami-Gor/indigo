@@ -89,12 +89,88 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   replay/ordering control, not authentication. Peer identity and channel
   integrity are enforced by VioletOS's capability-scoped IPC channel.
 
+### Live UI IPC (`indigo-ui` ↔ `indigo-core`)
+
+- `indigo-ui` connects to `/dev/violet/ipc/connect/indigo-core`; `indigo-core`
+  owns `/dev/violet/ipc/listen/indigo-core`. The mutual boot-image grants are
+  in `stage3-live-apps/indigo-core/manifest.txt` (`ipc: connect
+  indigo-net`, `ipc: accept indigo-ui`) and `stage3-live-apps/indigo-ui/manifest.txt`
+  (`caps:` empty, `ipc: connect indigo-core`). The live-IPC QEMU image
+  (`cargo xtask build stage3-live-ipc` +
+  `cargo xtask package stage3-live-ipc`) packages those manifests with
+  `indigo-core-live` as `/apps/indigo-core` and `indigo-ui-live` as
+  `/apps/indigo-ui`; existing Stage 1/CP/Stage 3 E2E and 3C fixture image
+  manifests are unchanged so those images remain valid.
+  `indigo-ui` requests **no capabilities** (`caps:` empty), has no
+  `Cap::Net`, no `/data` access and no key or token access; its only
+  dependencies are `indigo-view-model`, `libc` (display/input ABI) and the
+  existing workspace-pinned `zeroize` crate for `Zeroizing` command buffers.
+  `indigo-core` keeps **no `Cap::Net`**, its stage image manifest keeps only
+  `ipc: connect indigo-net`, and its default build still has no dependency on
+  `indigo-ui`.
+- **No protocol v3 change:** `indigo-core/src/protocol.rs` and
+  `indigo-net/src/protocol.rs` remain byte-identical and unchanged. The UI
+  channel carries messages in the existing bounded `MSG_SYNC_BATCH` message
+  with a 10-byte UI envelope (`seq u64 BE || kind u16 BE`) plus a bounded JSON
+  payload; UI←core uses kind `ViewModel` (ViewModel JSON) and kind
+  `CommandAck` (empty payload, correlated by `request_id`); UI→core uses kind
+  `Command` (`UiCommand` JSON for `SendMessage`, `VerifyDevice`, `Redact`).
+  Command rejection uses the existing two-byte `MSG_ERROR` with `E_PROTOCOL`,
+  `E_FRAME_TOO_LARGE` or `E_QUEUE_FULL`.
+- **Bounds and fail-closed rules:** ViewModel ≤ 65,536 bytes (and ≤ 64
+  transcript lines, 32,768 bytes per line, 16,384 bytes draft, 512 bytes
+  banner), command payload ≤ 16,384 bytes (`SendMessage` text ≤ 8,192 bytes;
+  identifiers ≤ 255 bytes; redaction reason ≤ 512 bytes). Core publisher
+  queue is 4 snapshots, core command queue is 8, UI outbound queue is 16;
+  overflow returns typed backpressure / `E_QUEUE_FULL` without evicting or
+  growing unbounded. Malformed, oversized, replayed, wrong-direction,
+  uncorrelated or unknown messages fail closed (client/server marked closed,
+  no state change, no command queued) and no panics occur on hostile input.
+  Before serving frames, `indigo-core` validates the runtime-injected peer
+  identity line `violet-ipc 1 indigo-ui` and rejects any other peer.
+- **Sanitized output and ownership:** `indigo-core` only publishes snapshots
+  built through the single read-only `indigo_core::view::view_model` accessor
+  (identity presence booleans, outbound queue count, sync backoff state as
+  static system lines); it never places keys, tokens, user/device/room IDs or
+  message bodies into a ViewModel. Core owns status/transcript/banner update
+  semantics; `indigo-ui` preserves its local draft/cursor when applying
+  updates and emits typed commands only. Serialized command payloads,
+  envelopes and protocol frames are held in `Zeroizing` buffers; queued
+  command strings are wiped on drop/error; no secret, token, key, identifier
+  or message body is logged. Plaintext draft/transcript `String`s already in
+  the UI state are not a new buffer type and follow the same heap-hygiene
+  limits below.
+- **Verification status:** the live UI IPC modules (`indigo-core/src/ui_ipc.rs`,
+  `indigo-ui/src/ipc.rs`) and their bounds/fail-closed/backpressure/redaction/
+  capability tests are host-tested. They are now also exercised end-to-end as
+  **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, with
+  distinct runtime PIDs) in the AArch64 QEMU emulator journey
+  `cargo xtask live-ipc-e2e` (phases L1..L5, run by
+  `.github/workflows/stage3-e2e.yml`). The journey asserts serial-log markers
+  for core start/listening, peer identity acceptance, initial ViewModel
+  publication, separate-process UI receipt/rendering, typed `SendMessage` +
+  correlated ACK, fail-closed rejection of an oversized UI frame (`E_FRAME_TOO_LARGE`,
+  server closed, no state change), clean exits and no command/identifier/secret
+  leakage in the guest log. **Still emulator-only / unverified on hardware:**
+  all handset/hardware behavior (touch/display/frame budget, secure boot and
+  hardware entropy, Wi-Fi/radio, battery, USB Diagnostics, Fogona/Moto G Pure
+  handset gates) remains unverified; the Gate 3C fixture app and combined
+  Stage 3 E2E app still use fixture/combined emulator evidence, and full 3C/3D
+  remain open. No hardware validation is claimed.
+
 ### Session rollback protection
 
 - The encrypted `session.enc` record carries an `epoch` field, paired with the
   plaintext counter `/data/indigo-core/session-epoch`.
+- On a fresh root (neither `session.enc` nor `session-key.enc` exists),
+  `session-epoch` is initialized explicitly to `0` using the atomic write
+  helper. If session or key material exists while `session-epoch` is missing,
+  reads/loads fail closed with
+  `StoreError::Corrupt("session_epoch_missing")`; they never fall back to `0`.
 - On load, the claimed epoch must be strictly greater than the stored epoch;
-  otherwise the load fails closed with `StoreError::Corrupt("session_rollback")`.
+  a lower or equal value fails closed with
+  `StoreError::Corrupt("session_rollback")`. The stored epoch is never
+  decreased.
 - Both writes use atomic rename with file and directory fsync
   (`atomic_write`). The order is deliberate: on load, `session.enc` is first
   bumped (epoch + 1) and fsynced via atomic rename, **then**
@@ -105,24 +181,42 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   and the invariant fails closed against rollback. An overflow of the epoch
   counter also fails closed.
 - Scope note: this detects rollback of `session.enc` while `session-epoch`
-  stays at the newer value. Rolling the whole `/data` volume back to an older
-  snapshot that contains both files consistently is outside what this in-app
-  check can observe.
+  stays at the newer value. The epoch file is plaintext and not
+  cryptographically authenticated; its integrity relies on the
+  `/data/indigo-core` boundary. Rolling the whole `/data` volume back to an
+  older snapshot that contains both files consistently is outside what this
+  in-app check can observe.
 
 ### Memory hygiene
 
 - Inbound plaintext IPC payloads are wrapped in `Zeroizing<Vec<u8>>` (from the
   `zeroize` crate) and wiped on drop: `Message.body`, `RawFrame.data`,
   `Partial.buf` (the reassembly buffer), and `HttpReply.body`.
+- Outbound and serialization buffers follow the same rule: IPC frames returned
+  by `encode_message`/written by `write_message`, `AuthorizedRequest` bodies,
+  encoded IPC request bodies and Authorization header lines, the temporary
+  `Bearer` header copy, HTTP request heads, parsed `HTTP_REQUEST` auth/payload
+  fields, raw/decoded HTTP response buffers, and session/config/outbox
+  serialization temporaries are held in `Zeroizing` buffers or wiped with
+  explicit `zeroize()`. Early returns, read/write errors, parser resets and
+  `SYNC_STOP` drop these buffers after wiping.
 - On parser reset and error paths, `Reassembler::reset` wipes the partially
   buffered plaintext in place before releasing the buffer, so rejected or
   aborted frames do not leave plaintext in the reassembler's heap buffer.
+- The live UI IPC path follows the same rule: UI command serialization and
+  envelope buffers use `Zeroizing`, outgoing frames are wiped by
+  `protocol::write_message`, incoming `Message.body` is zeroized on drop, and
+  queued command strings are wiped on drop or rejection in both the core
+  handler and UI client. Error messages carry only static codes/reasons and
+  never echo command text, identifiers or bodies.
 - Related: the session access token is held in `SecretString`, the decrypted
   session plaintext is zeroized after parsing, and SAS bytes are kept in
   `Zeroizing`.
 - This is heap-hygiene hardening, not an absolute guarantee: it does not cover
-  copies made by the kernel, the IPC transport, the peer process, or
-  intermediate allocations during buffer growth.
+  copies made by the kernel, the IPC transport, the peer process, swap, core
+  dumps, allocator behaviour, or intermediate allocations/serde temporaries
+  during buffer growth or parsing. Verification is QEMU AArch64 only; the
+  Stage 3 handset gates remain open.
 
 ## Out of Scope
 

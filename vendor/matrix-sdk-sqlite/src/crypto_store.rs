@@ -43,10 +43,10 @@ use matrix_sdk_crypto::{
 };
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, RoomId, TransactionId, UserId,
-    events::secret::request::SecretName,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
+    UserId, events::secret::request::SecretName,
 };
-use rusqlite::{OptionalExtension, named_params, params_from_iter};
+use rusqlite::{OptionalExtension, named_params};
 use tokio::{
     fs,
     sync::{Mutex, OwnedMutexGuard},
@@ -88,6 +88,9 @@ pub struct SqliteCryptoStore {
 
     /// Retained so we can re-apply runtime config on reopen.
     runtime_config: RuntimeConfig,
+
+    /// Sealed external epoch anchor path (Indigo integrity check).
+    anchor_path: Option<PathBuf>,
 
     // DB values cached in memory
     static_account: Arc<RwLock<Option<StaticAccountData>>>,
@@ -143,6 +146,7 @@ impl SqliteCryptoStore {
             db_path,
             pool_config,
             runtime_config,
+            anchor_path: None,
             static_account: Arc::new(RwLock::new(None)),
             save_changes_lock: Default::default(),
         })
@@ -174,11 +178,122 @@ impl SqliteCryptoStore {
         let pool_config = config.pool_config();
         let runtime_config = config.runtime_config();
 
-        let this =
+        let mut this =
             Self::open_with_pool(pool, config.secret.clone(), pool_config, runtime_config).await?;
+        this.anchor_path = config.anchor_path.clone();
+        this.verify_integrity().await?;
         this.write().await?.apply_runtime_config(runtime_config).await?;
 
         Ok(this)
+    }
+
+    /// Verify the sealed manifest (MAC + row-set hash) and compare/update the
+    /// external epoch anchor. Fails closed with typed errors.
+    async fn verify_integrity(&self) -> Result<(), OpenStoreError> {
+        let Some(cipher) = self.store_cipher.clone() else {
+            return Ok(());
+        };
+        let anchor_path = self.anchor_path.clone();
+        let conn = self.read().await.map_err(open_error_from_store)?;
+        let cipher_for_read = cipher.clone();
+        let out = conn
+            .interact(move |conn| -> Result<crate::integrity::Manifest> {
+                let manifest = crate::integrity::read_manifest(conn, &cipher_for_read)?
+                    .ok_or(Error::Integrity("manifest_missing"))?;
+                let (hash, count) = crate::integrity::compute_row_set_hash(conn)?;
+                if manifest.row_count != count || manifest.row_hash != hash {
+                    return Err(Error::CryptoRollback("row_set_hash_mismatch"));
+                }
+                Ok(manifest)
+            })
+            .await
+            .map_err(|e| open_error_from_store(Error::Sqlite(map_interact_err(e))))?;
+        let manifest = match out {
+            Ok(m) => m,
+            Err(e) => return Err(open_error_from_store(e)),
+        };
+        if let Some(path) = anchor_path {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let anchor_epoch = crate::integrity::decode_anchor(&cipher, &bytes)
+                        .map_err(|_| OpenStoreError::Rollback("anchor_invalid"))?;
+                    if manifest.epoch < anchor_epoch {
+                        return Err(OpenStoreError::Rollback("manifest_epoch_rollback"));
+                    }
+                    if manifest.epoch > anchor_epoch {
+                        crate::integrity::write_anchor_atomic(&path, &cipher, manifest.epoch)
+                            .map_err(|_| OpenStoreError::Integrity("anchor_write"))?;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if manifest.epoch == 0 {
+                        crate::integrity::write_anchor_atomic(&path, &cipher, 0)
+                            .map_err(|_| OpenStoreError::Integrity("anchor_write"))?;
+                    } else {
+                        return Err(OpenStoreError::Rollback("anchor_missing"));
+                    }
+                }
+                Err(_) => return Err(OpenStoreError::Integrity("anchor_read")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the current sealed manifest epoch.
+    pub async fn integrity_epoch(&self) -> Result<u64, OpenStoreError> {
+        let Some(cipher) = self.store_cipher.clone() else {
+            return Ok(0);
+        };
+        let conn = self.read().await.map_err(open_error_from_store)?;
+        let out = conn
+            .interact(move |conn| -> Result<u64> {
+                let manifest = crate::integrity::read_manifest(conn, &cipher)?
+                    .ok_or(Error::Integrity("manifest_missing"))?;
+                Ok(manifest.epoch)
+            })
+            .await
+            .map_err(|e| open_error_from_store(Error::Sqlite(map_interact_err(e))))?;
+        out.map_err(open_error_from_store)
+    }
+
+    /// Run one write transaction, advance the sealed manifest inside the same
+    /// transaction, then persist the external epoch anchor before releasing
+    /// the write lock.
+    async fn write_txn<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Transaction<'_>, &SqliteCryptoStore) -> Result<T> + Send + 'static,
+    {
+        let this = self.clone();
+        let cipher = self.store_cipher.clone();
+        let cipher_for_txn = cipher.clone();
+        let anchor_path = self.anchor_path.clone();
+        let write_guard = self.write().await?;
+        let out = write_guard
+            .interact(move |conn| -> Result<(T, Option<u64>)> {
+                conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+                let res = (|| -> Result<(T, Option<u64>)> {
+                    let txn = conn.transaction()?;
+                    let value = f(&txn, &this)?;
+                    let epoch = match &cipher_for_txn {
+                        Some(cipher) => Some(crate::integrity::bump_manifest(&txn, cipher)?),
+                        None => None,
+                    };
+                    txn.commit()?;
+                    Ok((value, epoch))
+                })();
+                conn.set_transaction_behavior(rusqlite::TransactionBehavior::Deferred);
+                res
+            })
+            .await
+            .map_err(map_interact_err)?;
+        let (value, epoch) = out?;
+        if let (Some(path), Some(epoch), Some(cipher)) = (anchor_path, epoch, cipher) {
+            crate::integrity::write_anchor_atomic(&path, &cipher, epoch)
+                .map_err(|_| Error::Integrity("anchor_write"))?;
+        }
+        drop(write_guard);
+        Ok(value)
     }
 
     /// Create an SQLite-based crypto store using the given SQLite database
@@ -211,8 +326,11 @@ impl SqliteCryptoStore {
         &self,
         value: Vec<u8>,
         backed_up: bool,
+        session_id: &[u8],
+        room_id: &[u8],
     ) -> Result<InboundGroupSession> {
-        let mut pickle: PickledInboundGroupSession = self.deserialize_value(&value)?;
+        let mut pickle: PickledInboundGroupSession =
+            self.deserialize_value_row("inbound_group_session", &[session_id, room_id], &value)?;
 
         // The `backed_up` SQL column is the source of truth, because we update
         // it inside `mark_inbound_group_sessions_as_backed_up` and don't update
@@ -220,10 +338,18 @@ impl SqliteCryptoStore {
         // puling it out of the DB).
         pickle.backed_up = backed_up;
 
-        Ok(InboundGroupSession::from_pickle(pickle)?)
+        let session = InboundGroupSession::from_pickle(pickle)?;
+        if self.encode_key("inbound_group_session", session.session_id()).deref() != session_id
+            || self.encode_key("inbound_group_session", session.room_id().as_bytes()).deref()
+                != room_id
+        {
+            return Err(Error::RelocatedBlob);
+        }
+        Ok(session)
     }
 
     fn deserialize_key_request(&self, value: &[u8], sent_out: bool) -> Result<GossipRequest> {
+        // Legacy path used only by the v18 migration, before v20 conversion.
         let mut request: GossipRequest = self.deserialize_value(value)?;
         // sent_out SQL column is source of truth, sent_out field in serialized
         // value needed for other stores though
@@ -231,8 +357,36 @@ impl SqliteCryptoStore {
         Ok(request)
     }
 
+    fn deserialize_key_request_row(
+        &self,
+        value: &[u8],
+        sent_out: bool,
+        request_id: &[u8],
+    ) -> Result<GossipRequest> {
+        let mut request: GossipRequest =
+            self.deserialize_value_row("key_requests", &[request_id], value)?;
+        request.sent_out = sent_out;
+        if self.encode_key("key_requests", request.request_id.as_bytes()).deref() != request_id {
+            return Err(Error::RelocatedBlob);
+        }
+        Ok(request)
+    }
+
     fn get_static_account(&self) -> Option<StaticAccountData> {
         self.static_account.read().unwrap().clone()
+    }
+
+    /// Legacy (pre-v20) account load used only while running the v19
+    /// migration, before rows are re-encrypted with row-bound AAD.
+    async fn load_account_legacy(&self) -> Result<Option<Account>> {
+        let conn = self.read().await?;
+        if let Some(pickle) = conn.get_kv("account").await? {
+            let pickle = self.deserialize_value(&pickle)?;
+            let account = Account::from_pickle(pickle).map_err(|_| Error::Unpickle)?;
+            Ok(Some(account))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Acquire a connection for executing read operations.
@@ -269,7 +423,270 @@ impl SqliteCryptoStore {
     }
 }
 
-const DATABASE_VERSION: u8 = 19;
+const DATABASE_VERSION: u8 = 20;
+
+fn open_error_from_store(e: Error) -> OpenStoreError {
+    match e {
+        Error::Integrity(r) => OpenStoreError::Integrity(r),
+        Error::CryptoRollback(r) => OpenStoreError::Rollback(r),
+        other => OpenStoreError::Migration(other),
+    }
+}
+
+fn legacy_to_row_blob(
+    cipher: &StoreCipher,
+    table: &str,
+    keys: &[&[u8]],
+    blob: &[u8],
+) -> Result<Vec<u8>> {
+    if crate::integrity::is_row_blob(blob) {
+        return Err(Error::Integrity("migration_mixed_format"));
+    }
+    let plain = crate::integrity::legacy_open(cipher, blob)?;
+    crate::integrity::seal_row(cipher, table, keys, &plain)
+}
+
+fn hash_matches(cipher: &StoreCipher, table: &str, raw: &[u8], hashed: &[u8]) -> bool {
+    cipher.hash_key(table, raw)[..] == hashed[..]
+}
+
+/// Explicit v19 -> v20 migration: re-encrypt every legacy StoreCipher value
+/// with its row-bound AEAD envelope and write the epoch-0 sealed manifest.
+/// Runs in the migration transaction; a failure rolls everything back.
+fn migrate_to_v20(txn: &rusqlite::Transaction<'_>, cipher: &StoreCipher) -> Result<()> {
+    // --- kv values (account, identity, backup keys, custom values, ...) ---
+    let kv_rows: Vec<(i64, String, Vec<u8>)> = {
+        let mut stmt = txn.prepare(
+            "SELECT rowid, key, value FROM kv WHERE key NOT IN ('cipher', 'version', ?1)",
+        )?;
+        stmt.query((crate::integrity::MANIFEST_KV_KEY,))?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, key, value) in kv_rows {
+        let plain = crate::integrity::legacy_open(cipher, &value)?;
+        let sealed = crate::integrity::seal_row(cipher, "kv", &[key.as_bytes()], &plain)?;
+        txn.execute("UPDATE kv SET value = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- device ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, user_id, device_id, data FROM device")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, user_id, device_id, data) in rows {
+        let plain = crate::integrity::legacy_open(cipher, &data)?;
+        let device: DeviceData = rmp_serde::from_slice(&plain)?;
+        if !hash_matches(cipher, "device", device.user_id().as_bytes(), &user_id)
+            || !hash_matches(cipher, "device", device.device_id().as_bytes(), &device_id)
+        {
+            return Err(Error::Integrity("migration_device_key_mismatch"));
+        }
+        let sealed = crate::integrity::seal_row(cipher, "device", &[&user_id, &device_id], &plain)?;
+        txn.execute("UPDATE device SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- identity ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, user_id, data FROM identity")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, user_id, data) in rows {
+        let plain = crate::integrity::legacy_open(cipher, &data)?;
+        let identity: UserIdentityData = rmp_serde::from_slice(&plain)?;
+        if !hash_matches(cipher, "identity", identity.user_id().as_bytes(), &user_id) {
+            return Err(Error::Integrity("migration_identity_key_mismatch"));
+        }
+        let sealed = crate::integrity::seal_row(cipher, "identity", &[&user_id], &plain)?;
+        txn.execute("UPDATE identity SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- tracked_user ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, user_id, data FROM tracked_user")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, user_id, data) in rows {
+        let plain = crate::integrity::legacy_open(cipher, &data)?;
+        let tracked: TrackedUser = rmp_serde::from_slice(&plain)?;
+        if !hash_matches(cipher, "tracked_users", tracked.user_id.as_bytes(), &user_id) {
+            return Err(Error::Integrity("migration_tracked_user_key_mismatch"));
+        }
+        let sealed = crate::integrity::seal_row(cipher, "tracked_user", &[&user_id], &plain)?;
+        txn.execute("UPDATE tracked_user SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- session ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, session_id, sender_key, data FROM session")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, session_id, sender_key, data) in rows {
+        let sealed = legacy_to_row_blob(cipher, "session", &[&session_id, &sender_key], &data)?;
+        txn.execute("UPDATE session SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- inbound_group_session ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt =
+            txn.prepare("SELECT rowid, session_id, room_id, data FROM inbound_group_session")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, session_id, room_id, data) in rows {
+        let plain = crate::integrity::legacy_open(cipher, &data)?;
+        let pickle: PickledInboundGroupSession = rmp_serde::from_slice(&plain)?;
+        let session = InboundGroupSession::from_pickle(pickle)?;
+        if !hash_matches(
+            cipher,
+            "inbound_group_session",
+            session.session_id().as_bytes(),
+            &session_id,
+        ) || !hash_matches(
+            cipher,
+            "inbound_group_session",
+            session.room_id().as_bytes(),
+            &room_id,
+        ) {
+            return Err(Error::Integrity("migration_inbound_session_key_mismatch"));
+        }
+        let sealed = crate::integrity::seal_row(
+            cipher,
+            "inbound_group_session",
+            &[&session_id, &room_id],
+            &plain,
+        )?;
+        txn.execute(
+            "UPDATE inbound_group_session SET data = ?1 WHERE rowid = ?2",
+            (sealed, rowid),
+        )?;
+    }
+
+    // --- outbound_group_session ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, room_id, data FROM outbound_group_session")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, room_id, data) in rows {
+        let sealed = legacy_to_row_blob(cipher, "outbound_group_session", &[&room_id], &data)?;
+        txn.execute(
+            "UPDATE outbound_group_session SET data = ?1 WHERE rowid = ?2",
+            (sealed, rowid),
+        )?;
+    }
+
+    // --- key_requests ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, request_id, data FROM key_requests")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, request_id, data) in rows {
+        let plain = crate::integrity::legacy_open(cipher, &data)?;
+        let request: GossipRequest = rmp_serde::from_slice(&plain)?;
+        if !hash_matches(cipher, "key_requests", request.request_id.as_bytes(), &request_id) {
+            return Err(Error::Integrity("migration_key_request_mismatch"));
+        }
+        let sealed = crate::integrity::seal_row(cipher, "key_requests", &[&request_id], &plain)?;
+        txn.execute("UPDATE key_requests SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- direct_withheld_info ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt =
+            txn.prepare("SELECT rowid, session_id, room_id, data FROM direct_withheld_info")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, session_id, room_id, data) in rows {
+        let sealed =
+            legacy_to_row_blob(cipher, "direct_withheld_info", &[&session_id, &room_id], &data)?;
+        txn.execute("UPDATE direct_withheld_info SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- room_settings ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, room_id, data FROM room_settings")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, room_id, data) in rows {
+        let sealed = legacy_to_row_blob(cipher, "room_settings", &[&room_id], &data)?;
+        txn.execute("UPDATE room_settings SET data = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- secrets_inbox ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, secret_name, secret FROM secrets_inbox")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, secret_name, secret) in rows {
+        let sealed = legacy_to_row_blob(cipher, "secrets_inbox", &[&secret_name], &secret)?;
+        txn.execute("UPDATE secrets_inbox SET secret = ?1 WHERE rowid = ?2", (sealed, rowid))?;
+    }
+
+    // --- received_room_key_bundle ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare(
+            "SELECT rowid, room_id, sender_user_id, bundle_data FROM received_room_key_bundle",
+        )?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, room_id, sender_user_id, data) in rows {
+        let sealed = legacy_to_row_blob(
+            cipher,
+            "received_room_key_bundle",
+            &[&room_id, &sender_user_id],
+            &data,
+        )?;
+        txn.execute(
+            "UPDATE received_room_key_bundle SET bundle_data = ?1 WHERE rowid = ?2",
+            (sealed, rowid),
+        )?;
+    }
+
+    // --- rooms_pending_key_bundle ---
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut stmt = txn.prepare("SELECT rowid, room_id, data FROM rooms_pending_key_bundle")?;
+        stmt.query(())?
+            .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (rowid, room_id, data) in rows {
+        let sealed = legacy_to_row_blob(cipher, "rooms_pending_key_bundle", &[&room_id], &data)?;
+        txn.execute(
+            "UPDATE rooms_pending_key_bundle SET data = ?1 WHERE rowid = ?2",
+            (sealed, rowid),
+        )?;
+    }
+
+    // Manifest epoch 0 baseline covers the freshly converted row set.
+    let (row_hash, row_count) = crate::integrity::compute_row_set_hash(txn)?;
+    crate::integrity::write_manifest(
+        txn,
+        cipher,
+        &crate::integrity::Manifest { epoch: 0, row_count, row_hash },
+    )?;
+    Ok(())
+}
 
 /// Key for the dehydrated device pickle key, also known as the dehydration key,
 /// in the key/value table. The value is persisted, so it keeps the old name.
@@ -558,13 +975,37 @@ pub(crate) async fn run_migrations(
         // Remove the sliding sync `pos` value stored in the crypto store. There
         // was recently an event cache migration that emptied the cache but
         // never reset the `pos` value, this fixes it.
-        let user_id = store.load_account().await?.map(|account| account.user_id.clone());
+        let user_id =
+            store.load_account_legacy().await?.map(|account| account.static_data().user_id.clone());
 
         conn.with_immediate_transaction(move |txn| {
             if let Some(user_id) = user_id {
                 txn.clear_kv(&format!("sliding_sync_store::room-list::{user_id}::instance"))?;
             }
             txn.set_db_version(19)
+        })
+        .await?;
+    }
+
+    if max_version.is_some_and(|max_version| max_version < 20) {
+        return Ok(());
+    }
+
+    if version < 20 {
+        debug!("Upgrading database to version 20");
+        let store = store.clone();
+        let cipher = store.store_cipher.clone().ok_or(Error::Integrity("cipher_missing"))?;
+        conn.with_immediate_transaction(move |txn| {
+            migrate_to_v20(txn, &cipher)?;
+            txn.set_db_version(20)?;
+            // Recompute after setting the version row so the manifest covers it.
+            let (row_hash, row_count) = crate::integrity::compute_row_set_hash(txn)?;
+            crate::integrity::write_manifest(
+                txn,
+                &cipher,
+                &crate::integrity::Manifest { epoch: 0, row_count, row_hash },
+            )?;
+            Ok::<(), Error>(())
         })
         .await?;
     }
@@ -814,11 +1255,19 @@ impl SqliteConnectionExt for rusqlite::Connection {
 
 #[async_trait]
 trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
-    async fn get_sessions_for_sender_key(&self, sender_key: Key) -> Result<Vec<Vec<u8>>> {
+    async fn get_sessions_for_sender_key(
+        &self,
+        sender_key: Key,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .prepare("SELECT data FROM session WHERE sender_key = ?", |mut stmt| {
-                stmt.query((sender_key,))?.mapped(|row| row.get(0)).collect()
-            })
+            .prepare(
+                "SELECT session_id, sender_key, data FROM session WHERE sender_key = ?",
+                |mut stmt| {
+                    stmt.query((sender_key,))?
+                        .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                        .collect()
+                },
+            )
             .await?)
     }
 
@@ -836,11 +1285,16 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
-    async fn get_inbound_group_sessions(&self) -> Result<Vec<(Vec<u8>, bool)>> {
+    async fn get_inbound_group_sessions(&self) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, bool)>> {
         Ok(self
-            .prepare("SELECT data, backed_up FROM inbound_group_session", |mut stmt| {
-                stmt.query(())?.mapped(|row| Ok((row.get(0)?, row.get(1)?))).collect()
-            })
+            .prepare(
+                "SELECT session_id, room_id, data, backed_up FROM inbound_group_session",
+                |mut stmt| {
+                    stmt.query(())?
+                        .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                        .collect()
+                },
+            )
             .await?)
     }
 
@@ -864,15 +1318,17 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
     async fn get_inbound_group_sessions_by_room_id(
         &self,
         room_id: Key,
-    ) -> Result<Vec<(Vec<u8>, bool)>> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, bool)>> {
         Ok(self
             .prepare(
-                "SELECT data, backed_up FROM inbound_group_session WHERE room_id = :room_id",
+                "SELECT session_id, room_id, data, backed_up FROM inbound_group_session WHERE room_id = :room_id",
                 move |mut stmt| {
                     stmt.query(named_params! {
                         ":room_id": room_id,
                     })?
-                    .mapped(|row| Ok((row.get(0)?, row.get(1)?)))
+                    .mapped(|row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
                     .collect()
                 },
             )
@@ -885,11 +1341,11 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
         sender_data_type: SenderDataType,
         after_session_id: Option<Key>,
         limit: usize,
-    ) -> Result<Vec<(Vec<u8>, bool)>> {
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, bool)>> {
         Ok(self
             .prepare(
                 "
-                SELECT data, backed_up
+                SELECT session_id, room_id, data, backed_up
                 FROM inbound_group_session
                 WHERE sender_key = :sender_key
                     AND sender_data_type = :sender_data_type
@@ -911,47 +1367,28 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
                         ":after_session_id": after_session_id,
                         ":limit": limit,
                     })?
-                    .mapped(|row| Ok((row.get(0)?, row.get(1)?)))
+                    .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
                     .collect()
                 },
             )
             .await?)
     }
 
-    async fn get_inbound_group_sessions_for_backup(&self, limit: usize) -> Result<Vec<Vec<u8>>> {
+    async fn get_inbound_group_sessions_for_backup(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
         Ok(self
             .prepare(
-                "SELECT data FROM inbound_group_session WHERE backed_up = FALSE LIMIT ?",
-                move |mut stmt| stmt.query((limit,))?.mapped(|row| row.get(0)).collect(),
+                "SELECT session_id, room_id, data FROM inbound_group_session WHERE backed_up = FALSE LIMIT ?",
+                move |mut stmt| {
+                    stmt.query((limit,))?.mapped(|row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .collect()
+                },
             )
             .await?)
-    }
-
-    async fn mark_inbound_group_sessions_as_backed_up(&self, session_ids: Vec<Key>) -> Result<()> {
-        if session_ids.is_empty() {
-            // We are not expecting to be called with an empty list of sessions
-            warn!("No sessions to mark as backed up!");
-            return Ok(());
-        }
-
-        self.chunk_large_query_over(session_ids, None, move |txn, session_ids| {
-            // Safety: host parameters are not generated using any user input
-            // except the number of session IDs, so it is safe from injection.
-            let query = format!(
-                "UPDATE inbound_group_session SET backed_up = TRUE where session_id IN ({})",
-                session_ids.host_parameters()
-            );
-            txn.prepare(&query)?.execute(params_from_iter(session_ids))?;
-            Ok(Vec::<()>::new())
-        })
-        .await?;
-
-        Ok(())
-    }
-
-    async fn reset_inbound_group_session_backup_state(&self) -> Result<()> {
-        self.execute("UPDATE inbound_group_session SET backed_up = FALSE", ()).await?;
-        Ok(())
     }
 
     async fn get_outbound_group_session(&self, room_id: Key) -> Result<Option<Vec<u8>>> {
@@ -976,10 +1413,10 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
-    async fn get_user_devices(&self, user_id: Key) -> Result<Vec<Vec<u8>>> {
+    async fn get_user_devices(&self, user_id: Key) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .prepare("SELECT data FROM device WHERE user_id = ?", |mut stmt| {
-                stmt.query((user_id,))?.mapped(|row| row.get(0)).collect()
+            .prepare("SELECT device_id, data FROM device WHERE user_id = ?", |mut stmt| {
+                stmt.query((user_id,))?.mapped(|row| Ok((row.get(0)?, row.get(1)?))).collect()
             })
             .await?)
     }
@@ -1000,28 +1437,11 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             > 0)
     }
 
-    async fn get_tracked_users(&self) -> Result<Vec<Vec<u8>>> {
+    async fn get_tracked_users(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .prepare("SELECT data FROM tracked_user", |mut stmt| {
-                stmt.query(())?.mapped(|row| row.get(0)).collect()
+            .prepare("SELECT user_id, data FROM tracked_user", |mut stmt| {
+                stmt.query(())?.mapped(|row| Ok((row.get(0)?, row.get(1)?))).collect()
             })
-            .await?)
-    }
-
-    async fn add_tracked_users(&self, users: Vec<(Key, Vec<u8>)>) -> Result<()> {
-        Ok(self
-            .prepare(
-                "INSERT INTO tracked_user (user_id, data) \
-                 VALUES (?1, ?2) \
-                 ON CONFLICT (user_id) DO UPDATE SET data = ?2",
-                |mut stmt| {
-                    for (user_id, data) in users {
-                        stmt.execute((user_id, data))?;
-                    }
-
-                    Ok(())
-                },
-            )
             .await?)
     }
 
@@ -1039,20 +1459,26 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
-    async fn get_secret_request_by_info(&self, info: Key) -> Result<Option<(Vec<u8>, bool)>> {
+    async fn get_secret_request_by_info(
+        &self,
+        info: Key,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, bool)>> {
         Ok(self
-            .query_one("SELECT data, sent_out FROM key_requests WHERE info = ?", (info,), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
+            .query_one(
+                "SELECT request_id, data, sent_out FROM key_requests WHERE info = ?",
+                (info,),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .await
             .optional()?)
     }
 
-    async fn get_unsent_secret_requests(&self) -> Result<Vec<Vec<u8>>> {
+    async fn get_unsent_secret_requests(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .prepare("SELECT data FROM key_requests WHERE sent_out = FALSE", |mut stmt| {
-                stmt.query(())?.mapped(|row| row.get(0)).collect()
-            })
+            .prepare(
+                "SELECT request_id, data FROM key_requests WHERE sent_out = FALSE",
+                |mut stmt| stmt.query(())?.mapped(|row| Ok((row.get(0)?, row.get(1)?))).collect(),
+            )
             .await?)
     }
 
@@ -1089,11 +1515,19 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
-    async fn get_withheld_sessions_by_room_id(&self, room_id: Key) -> Result<Vec<Vec<u8>>> {
+    async fn get_withheld_sessions_by_room_id(
+        &self,
+        room_id: Key,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .prepare("SELECT data FROM direct_withheld_info WHERE room_id = ?1", |mut stmt| {
-                stmt.query((room_id,))?.mapped(|row| row.get(0)).collect()
-            })
+            .prepare(
+                "SELECT session_id, room_id, data FROM direct_withheld_info WHERE room_id = ?1",
+                |mut stmt| {
+                    stmt.query((room_id,))?
+                        .mapped(|row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                        .collect()
+                },
+            )
             .await?)
     }
 
@@ -1132,9 +1566,11 @@ trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
-    async fn get_all_rooms_pending_key_bundle(&self) -> Result<Vec<Vec<u8>>> {
+    async fn get_all_rooms_pending_key_bundle(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         Ok(self
-            .query_many("SELECT data FROM rooms_pending_key_bundle", (), |row| row.get(0))
+            .query_many("SELECT room_id, data FROM rooms_pending_key_bundle", (), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .await?)
     }
 
@@ -1159,7 +1595,7 @@ impl CryptoStore for SqliteCryptoStore {
     async fn load_account(&self) -> Result<Option<Account>> {
         let conn = self.read().await?;
         if let Some(pickle) = conn.get_kv("account").await? {
-            let pickle = self.deserialize_value(&pickle)?;
+            let pickle = self.deserialize_value_row("kv", &[b"account"], &pickle)?;
 
             let account = Account::from_pickle(pickle).map_err(|_| Error::Unpickle)?;
 
@@ -1174,7 +1610,7 @@ impl CryptoStore for SqliteCryptoStore {
     async fn load_identity(&self) -> Result<Option<PrivateCrossSigningIdentity>> {
         let conn = self.read().await?;
         if let Some(i) = conn.get_kv("identity").await? {
-            let pickle = self.deserialize_value(&i)?;
+            let pickle = self.deserialize_value_row("kv", &[b"identity"], &i)?;
             Ok(Some(PrivateCrossSigningIdentity::from_pickle(pickle).map_err(|_| Error::Unpickle)?))
         } else {
             Ok(None)
@@ -1195,18 +1631,15 @@ impl CryptoStore for SqliteCryptoStore {
             None
         };
 
-        let this = self.clone();
-        self.write()
-            .await?
-            .with_immediate_transaction(move |txn| {
-                if let Some(pickled_account) = pickled_account {
-                    let serialized_account = this.serialize_value(&pickled_account)?;
-                    txn.set_kv("account", &serialized_account)?;
-                }
-
-                Ok::<_, Error>(())
-            })
-            .await?;
+        self.write_txn(move |txn, this| {
+            if let Some(pickled_account) = &pickled_account {
+                let serialized_account =
+                    this.serialize_value_row("kv", &[b"account"], pickled_account)?;
+                txn.set_kv("account", &serialized_account)?;
+            }
+            Ok(())
+        })
+        .await?;
 
         Ok(())
     }
@@ -1247,138 +1680,163 @@ impl CryptoStore for SqliteCryptoStore {
             outbound_session_changes.push((room_id, pickle));
         }
 
-        let this = self.clone();
-        self.write()
-            .await?
-            .with_immediate_transaction(move |txn| {
-                if let Some(pickled_private_identity) = &pickled_private_identity {
-                    let serialized_private_identity =
-                        this.serialize_value(pickled_private_identity)?;
-                    txn.set_kv("identity", &serialized_private_identity)?;
-                }
+        self.write_txn(move |txn, this| {
+            if let Some(pickled_private_identity) = &pickled_private_identity {
+                let serialized_private_identity =
+                    this.serialize_value_row("kv", &[b"identity"], pickled_private_identity)?;
+                txn.set_kv("identity", &serialized_private_identity)?;
+            }
 
-                if let Some(token) = &changes.next_batch_token {
-                    let serialized_token = this.serialize_value(token)?;
-                    txn.set_kv("next_batch_token", &serialized_token)?;
-                }
+            if let Some(token) = &changes.next_batch_token {
+                let serialized_token =
+                    this.serialize_value_row("kv", &[b"next_batch_token"], token)?;
+                txn.set_kv("next_batch_token", &serialized_token)?;
+            }
 
-                if let Some(decryption_key) = &changes.backup_decryption_key {
-                    let serialized_decryption_key = this.serialize_value(decryption_key)?;
-                    txn.set_kv("recovery_key_v1", &serialized_decryption_key)?;
-                }
+            if let Some(decryption_key) = &changes.backup_decryption_key {
+                let serialized_decryption_key =
+                    this.serialize_value_row("kv", &[b"recovery_key_v1"], decryption_key)?;
+                txn.set_kv("recovery_key_v1", &serialized_decryption_key)?;
+            }
 
-                if let Some(backup_version) = &changes.backup_version {
-                    let serialized_backup_version = this.serialize_value(backup_version)?;
-                    txn.set_kv("backup_version_v1", &serialized_backup_version)?;
-                }
+            if let Some(backup_version) = &changes.backup_version {
+                let serialized_backup_version =
+                    this.serialize_value_row("kv", &[b"backup_version_v1"], backup_version)?;
+                txn.set_kv("backup_version_v1", &serialized_backup_version)?;
+            }
 
-                if let Some(dehydration_key) = &changes.dehydrated_device_pickle_key {
-                    let serialized_dehydration_key = this.serialize_value(dehydration_key)?;
-                    txn.set_kv(DEHYDRATED_DEVICE_PICKLE_KEY, &serialized_dehydration_key)?;
-                }
+            if let Some(dehydration_key) = &changes.dehydrated_device_pickle_key {
+                let serialized_dehydration_key = this.serialize_value_row(
+                    "kv",
+                    &[DEHYDRATED_DEVICE_PICKLE_KEY.as_bytes()],
+                    dehydration_key,
+                )?;
+                txn.set_kv(DEHYDRATED_DEVICE_PICKLE_KEY, &serialized_dehydration_key)?;
+            }
 
-                for device in changes.devices.new.iter().chain(&changes.devices.changed) {
-                    let user_id = this.encode_key("device", device.user_id().as_bytes());
-                    let device_id = this.encode_key("device", device.device_id().as_bytes());
-                    let data = this.serialize_value(&device)?;
-                    txn.set_device(&user_id, &device_id, &data)?;
-                }
+            for device in changes.devices.new.iter().chain(&changes.devices.changed) {
+                let user_id = this.encode_key("device", device.user_id().as_bytes());
+                let device_id = this.encode_key("device", device.device_id().as_bytes());
+                let data = this.serialize_value_row("device", &[&user_id, &device_id], &device)?;
+                txn.set_device(&user_id, &device_id, &data)?;
+            }
 
-                for device in &changes.devices.deleted {
-                    let user_id = this.encode_key("device", device.user_id().as_bytes());
-                    let device_id = this.encode_key("device", device.device_id().as_bytes());
-                    txn.delete_device(&user_id, &device_id)?;
-                }
+            for device in &changes.devices.deleted {
+                let user_id = this.encode_key("device", device.user_id().as_bytes());
+                let device_id = this.encode_key("device", device.device_id().as_bytes());
+                txn.delete_device(&user_id, &device_id)?;
+            }
 
-                for identity in changes.identities.changed.iter().chain(&changes.identities.new) {
-                    let user_id = this.encode_key("identity", identity.user_id().as_bytes());
-                    let data = this.serialize_value(&identity)?;
-                    txn.set_identity(&user_id, &data)?;
-                }
+            for identity in changes.identities.changed.iter().chain(&changes.identities.new) {
+                let user_id = this.encode_key("identity", identity.user_id().as_bytes());
+                let data = this.serialize_value_row("identity", &[&user_id], &identity)?;
+                txn.set_identity(&user_id, &data)?;
+            }
 
-                for (session_id, sender_key, pickle) in &session_changes {
-                    let serialized_session = this.serialize_value(&pickle)?;
-                    txn.set_session(session_id, sender_key, &serialized_session)?;
-                }
+            for (session_id, sender_key, pickle) in &session_changes {
+                let serialized_session =
+                    this.serialize_value_row("session", &[session_id, sender_key], pickle)?;
+                txn.set_session(session_id, sender_key, &serialized_session)?;
+            }
 
-                for (room_id, session_id, pickle, sender_key) in &inbound_session_changes {
-                    let serialized_session = this.serialize_value(&pickle)?;
-                    txn.set_inbound_group_session(
-                        room_id,
-                        session_id,
-                        &serialized_session,
-                        pickle.backed_up,
-                        Some(sender_key),
-                        Some(pickle.sender_data.to_type() as u8),
+            for (room_id, session_id, pickle, sender_key) in &inbound_session_changes {
+                let serialized_session = this.serialize_value_row(
+                    "inbound_group_session",
+                    &[session_id, room_id],
+                    pickle,
+                )?;
+                txn.set_inbound_group_session(
+                    room_id,
+                    session_id,
+                    &serialized_session,
+                    pickle.backed_up,
+                    Some(sender_key),
+                    Some(pickle.sender_data.to_type() as u8),
+                )?;
+            }
+
+            for (room_id, pickle) in &outbound_session_changes {
+                let serialized_session =
+                    this.serialize_json_row("outbound_group_session", &[room_id], pickle)?;
+                txn.set_outbound_group_session(room_id, &serialized_session)?;
+            }
+
+            for hash in &changes.message_hashes {
+                let hash = rmp_serde::to_vec(hash)?;
+                txn.add_olm_hash(&hash)?;
+            }
+
+            for request in changes.key_requests {
+                let request_id = this.encode_key("key_requests", request.request_id.as_bytes());
+                let serialized_request =
+                    this.serialize_value_row("key_requests", &[&request_id], &request)?;
+                let serialized_info = this.encode_key("key_requests", request.info.as_key());
+                txn.set_key_request(
+                    &request_id,
+                    request.sent_out,
+                    &serialized_request,
+                    &serialized_info,
+                )?;
+            }
+
+            for (room_id, data) in changes.withheld_session_info {
+                for (session_id, event) in data {
+                    let session_id = this.encode_key("direct_withheld_info", session_id);
+                    let room_id = this.encode_key("direct_withheld_info", &room_id);
+                    let serialized_info = this.serialize_json_row(
+                        "direct_withheld_info",
+                        &[&session_id, &room_id],
+                        &event,
                     )?;
+                    txn.set_direct_withheld(&session_id, &room_id, &serialized_info)?;
                 }
+            }
 
-                for (room_id, pickle) in &outbound_session_changes {
-                    let serialized_session = this.serialize_json(&pickle)?;
-                    txn.set_outbound_group_session(room_id, &serialized_session)?;
-                }
+            for (room_id, settings) in changes.room_settings {
+                let room_id = this.encode_key("room_settings", room_id.as_bytes());
+                let value = this.serialize_value_row("room_settings", &[&room_id], &settings)?;
+                txn.set_room_settings(&room_id, &value)?;
+            }
 
-                for hash in &changes.message_hashes {
-                    let hash = rmp_serde::to_vec(hash)?;
-                    txn.add_olm_hash(&hash)?;
-                }
+            for secret in changes.secrets {
+                let secret_name = this.encode_key("secrets_inbox", secret.secret_name.to_string());
+                let value = this.serialize_json_row(
+                    "secrets_inbox",
+                    &[&secret_name],
+                    secret.secret.deref(),
+                )?;
+                txn.set_secret(&secret_name, &value)?;
+            }
 
-                for request in changes.key_requests {
-                    let request_id = this.encode_key("key_requests", request.request_id.as_bytes());
-                    let serialized_request = this.serialize_value(&request)?;
-                    let serialized_info = this.encode_key("key_requests", request.info.as_key());
-                    txn.set_key_request(
-                        &request_id,
-                        request.sent_out,
-                        &serialized_request,
-                        &serialized_info,
-                    )?;
-                }
+            for bundle in changes.received_room_key_bundles {
+                let room_id =
+                    this.encode_key("received_room_key_bundle", &bundle.bundle_data.room_id);
+                let user_id = this.encode_key("received_room_key_bundle", &bundle.sender_user);
+                let value = this.serialize_value_row(
+                    "received_room_key_bundle",
+                    &[&room_id, &user_id],
+                    &bundle,
+                )?;
+                txn.set_received_room_key_bundle(&room_id, &user_id, &value)?;
+            }
 
-                for (room_id, data) in changes.withheld_session_info {
-                    for (session_id, event) in data {
-                        let session_id = this.encode_key("direct_withheld_info", session_id);
-                        let room_id = this.encode_key("direct_withheld_info", &room_id);
-                        let serialized_info = this.serialize_json(&event)?;
-                        txn.set_direct_withheld(&session_id, &room_id, &serialized_info)?;
-                    }
-                }
+            for room in changes.room_key_backups_fully_downloaded {
+                let room_id = this.encode_key("room_key_backups_fully_downloaded", &room);
+                txn.set_has_downloaded_all_room_keys(&room_id)?;
+            }
 
-                for (room_id, settings) in changes.room_settings {
-                    let room_id = this.encode_key("room_settings", room_id.as_bytes());
-                    let value = this.serialize_value(&settings)?;
-                    txn.set_room_settings(&room_id, &value)?;
-                }
+            for (room, details) in changes.rooms_pending_key_bundle {
+                let room_id = this.encode_key("rooms_pending_key_bundle", &room);
+                let value = details
+                    .as_ref()
+                    .map(|d| this.serialize_value_row("rooms_pending_key_bundle", &[&room_id], d))
+                    .transpose()?;
+                txn.set_room_pending_key_bundle(&room_id, value.as_deref())?;
+            }
 
-                for secret in changes.secrets {
-                    let secret_name =
-                        this.encode_key("secrets_inbox", secret.secret_name.to_string());
-                    let value = this.serialize_json(secret.secret.deref())?;
-                    txn.set_secret(&secret_name, &value)?;
-                }
-
-                for bundle in changes.received_room_key_bundles {
-                    let room_id =
-                        this.encode_key("received_room_key_bundle", &bundle.bundle_data.room_id);
-                    let user_id = this.encode_key("received_room_key_bundle", &bundle.sender_user);
-                    let value = this.serialize_value(&bundle)?;
-                    txn.set_received_room_key_bundle(&room_id, &user_id, &value)?;
-                }
-
-                for room in changes.room_key_backups_fully_downloaded {
-                    let room_id = this.encode_key("room_key_backups_fully_downloaded", &room);
-                    txn.set_has_downloaded_all_room_keys(&room_id)?;
-                }
-
-                for (room, details) in changes.rooms_pending_key_bundle {
-                    let room_id = this.encode_key("rooms_pending_key_bundle", &room);
-                    let value = details.as_ref().map(|d| this.serialize_value(d)).transpose()?;
-                    txn.set_room_pending_key_bundle(&room_id, value.as_deref())?;
-                }
-
-                Ok::<_, Error>(())
-            })
-            .await?;
+            Ok(())
+        })
+        .await?;
 
         Ok(())
     }
@@ -1415,9 +1873,18 @@ impl CryptoStore for SqliteCryptoStore {
             .get_sessions_for_sender_key(self.encode_key("session", sender_key.as_bytes()))
             .await?
             .into_iter()
-            .map(|bytes| {
-                let pickle = self.deserialize_value(&bytes)?;
-                Session::from_pickle(device_keys.clone(), pickle).map_err(|_| Error::AccountUnset)
+            .map(|(session_id, sender_key_col, bytes)| {
+                let pickle =
+                    self.deserialize_value_row("session", &[&session_id, &sender_key_col], &bytes)?;
+                let session = Session::from_pickle(device_keys.clone(), pickle)
+                    .map_err(|_| Error::AccountUnset)?;
+                if self.encode_key("session", session.session_id()).deref() != session_id.as_slice()
+                    || self.encode_key("session", session.sender_key().to_base64()).deref()
+                        != sender_key_col.as_slice()
+                {
+                    return Err(Error::RelocatedBlob);
+                }
+                Ok(session)
             })
             .collect::<Result<_>>()?;
 
@@ -1430,20 +1897,25 @@ impl CryptoStore for SqliteCryptoStore {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<Option<InboundGroupSession>> {
-        let session_id = self.encode_key("inbound_group_session", session_id);
+        let session_id_key = self.encode_key("inbound_group_session", session_id);
         let Some((room_id_from_db, value, backed_up)) =
-            self.read().await?.get_inbound_group_session(session_id).await?
+            self.read().await?.get_inbound_group_session(session_id_key.clone()).await?
         else {
             return Ok(None);
         };
 
-        let room_id = self.encode_key("inbound_group_session", room_id.as_bytes());
-        if *room_id != room_id_from_db {
+        let room_id_key = self.encode_key("inbound_group_session", room_id.as_bytes());
+        if room_id_key.deref() != room_id_from_db.as_slice() {
             warn!("expected room_id for session_id doesn't match what's in the DB");
             return Ok(None);
         }
 
-        Ok(Some(self.deserialize_and_unpickle_inbound_group_session(value, backed_up)?))
+        Ok(Some(self.deserialize_and_unpickle_inbound_group_session(
+            value,
+            backed_up,
+            session_id_key.deref(),
+            room_id_key.deref(),
+        )?))
     }
 
     async fn get_inbound_group_sessions(&self) -> Result<Vec<InboundGroupSession>> {
@@ -1452,8 +1924,13 @@ impl CryptoStore for SqliteCryptoStore {
             .get_inbound_group_sessions()
             .await?
             .into_iter()
-            .map(|(value, backed_up)| {
-                self.deserialize_and_unpickle_inbound_group_session(value, backed_up)
+            .map(|(session_id, room_id, value, backed_up)| {
+                self.deserialize_and_unpickle_inbound_group_session(
+                    value,
+                    backed_up,
+                    &session_id,
+                    &room_id,
+                )
             })
             .collect()
     }
@@ -1468,8 +1945,13 @@ impl CryptoStore for SqliteCryptoStore {
             .get_inbound_group_sessions_by_room_id(room_id)
             .await?
             .into_iter()
-            .map(|(value, backed_up)| {
-                self.deserialize_and_unpickle_inbound_group_session(value, backed_up)
+            .map(|(session_id, room_id_col, value, backed_up)| {
+                self.deserialize_and_unpickle_inbound_group_session(
+                    value,
+                    backed_up,
+                    &session_id,
+                    &room_id_col,
+                )
             })
             .collect()
     }
@@ -1495,8 +1977,13 @@ impl CryptoStore for SqliteCryptoStore {
             )
             .await?
             .into_iter()
-            .map(|(value, backed_up)| {
-                self.deserialize_and_unpickle_inbound_group_session(value, backed_up)
+            .map(|(session_id, room_id, value, backed_up)| {
+                self.deserialize_and_unpickle_inbound_group_session(
+                    value,
+                    backed_up,
+                    &session_id,
+                    &room_id,
+                )
             })
             .collect()
     }
@@ -1518,7 +2005,14 @@ impl CryptoStore for SqliteCryptoStore {
             .get_inbound_group_sessions_for_backup(limit)
             .await?
             .into_iter()
-            .map(|value| self.deserialize_and_unpickle_inbound_group_session(value, false))
+            .map(|(session_id, room_id, value)| {
+                self.deserialize_and_unpickle_inbound_group_session(
+                    value,
+                    false,
+                    &session_id,
+                    &room_id,
+                )
+            })
             .collect()
     }
 
@@ -1527,20 +2021,32 @@ impl CryptoStore for SqliteCryptoStore {
         _backup_version: &str,
         session_ids: &[(&RoomId, &str)],
     ) -> Result<()> {
-        Ok(self
-            .write()
-            .await?
-            .mark_inbound_group_sessions_as_backed_up(
-                session_ids
-                    .iter()
-                    .map(|(_, s)| self.encode_key("inbound_group_session", s))
-                    .collect(),
-            )
-            .await?)
+        if session_ids.is_empty() {
+            warn!("No sessions to mark as backed up!");
+            return Ok(());
+        }
+        let keys: Vec<Key> =
+            session_ids.iter().map(|(_, s)| self.encode_key("inbound_group_session", s)).collect();
+        self.write_txn(move |txn, _| {
+            let mut stmt = txn.prepare(
+                "UPDATE inbound_group_session SET backed_up = TRUE WHERE session_id = ?",
+            )?;
+            for session_id in keys {
+                stmt.execute((session_id,))?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn reset_backup_state(&self) -> Result<()> {
-        Ok(self.write().await?.reset_inbound_group_session_backup_state().await?)
+        self.write_txn(|txn, _| {
+            txn.execute("UPDATE inbound_group_session SET backed_up = FALSE", ())?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn load_backup_keys(&self) -> Result<BackupKeys> {
@@ -1549,13 +2055,13 @@ impl CryptoStore for SqliteCryptoStore {
         let backup_version = conn
             .get_kv("backup_version_v1")
             .await?
-            .map(|value| self.deserialize_value(&value))
+            .map(|value| self.deserialize_value_row("kv", &[b"backup_version_v1"], &value))
             .transpose()?;
 
         let decryption_key = conn
             .get_kv("recovery_key_v1")
             .await?
-            .map(|value| self.deserialize_value(&value))
+            .map(|value| self.deserialize_value_row("kv", &[b"recovery_key_v1"], &value))
             .transpose()?;
 
         Ok(BackupKeys { backup_version, decryption_key })
@@ -1566,31 +2072,45 @@ impl CryptoStore for SqliteCryptoStore {
 
         conn.get_kv(DEHYDRATED_DEVICE_PICKLE_KEY)
             .await?
-            .map(|value| self.deserialize_value(&value))
+            .map(|value| {
+                self.deserialize_value_row("kv", &[DEHYDRATED_DEVICE_PICKLE_KEY.as_bytes()], &value)
+            })
             .transpose()
     }
 
     async fn delete_dehydrated_device_pickle_key(&self) -> Result<(), Self::Error> {
-        Ok(self.write().await?.clear_kv(DEHYDRATED_DEVICE_PICKLE_KEY).await?)
+        self.write_txn(|txn, _| {
+            txn.execute("DELETE FROM kv WHERE key = ?1", (DEHYDRATED_DEVICE_PICKLE_KEY,))?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
     async fn get_outbound_group_session(
         &self,
         room_id: &RoomId,
     ) -> Result<Option<OutboundGroupSession>> {
-        let room_id = self.encode_key("outbound_group_session", room_id.as_bytes());
-        let Some(value) = self.read().await?.get_outbound_group_session(room_id).await? else {
+        let room_key = self.encode_key("outbound_group_session", room_id.as_bytes());
+        let Some(value) = self.read().await?.get_outbound_group_session(room_key.clone()).await?
+        else {
             return Ok(None);
         };
 
         let account_info = self.get_static_account().ok_or(Error::AccountUnset)?;
 
-        let pickle = self.deserialize_json(&value)?;
+        let pickle =
+            self.deserialize_json_row("outbound_group_session", &[room_key.deref()], &value)?;
         let session = OutboundGroupSession::from_pickle(
             account_info.device_id,
             account_info.identity_keys,
             pickle,
         )
         .map_err(|_| Error::Unpickle)?;
+        if self.encode_key("outbound_group_session", session.room_id().as_bytes()).deref()
+            != room_key.deref()
+        {
+            return Err(Error::RelocatedBlob);
+        }
 
         return Ok(Some(session));
     }
@@ -1600,23 +2120,39 @@ impl CryptoStore for SqliteCryptoStore {
             .await?
             .get_tracked_users()
             .await?
-            .iter()
-            .map(|value| self.deserialize_value(value))
+            .into_iter()
+            .map(|(user_key, value)| {
+                let tracked: TrackedUser =
+                    self.deserialize_value_row("tracked_user", &[&user_key], &value)?;
+                if self.encode_key("tracked_users", tracked.user_id.as_bytes()).deref()
+                    != user_key.as_slice()
+                {
+                    return Err(Error::RelocatedBlob);
+                }
+                Ok(tracked)
+            })
             .collect()
     }
 
     async fn save_tracked_users(&self, tracked_users: &[(&UserId, bool)]) -> Result<()> {
-        let users: Vec<(Key, Vec<u8>)> = tracked_users
-            .iter()
-            .map(|(u, d)| {
-                let user_id = self.encode_key("tracked_users", u.as_bytes());
-                let data =
-                    self.serialize_value(&TrackedUser { user_id: (*u).into(), dirty: *d })?;
-                Ok((user_id, data))
-            })
-            .collect::<Result<_>>()?;
-
-        Ok(self.write().await?.add_tracked_users(users).await?)
+        let users: Vec<(OwnedUserId, bool)> =
+            tracked_users.iter().map(|(u, d)| ((*u).to_owned(), *d)).collect();
+        self.write_txn(move |txn, this| {
+            let mut stmt = txn.prepare(
+                "INSERT INTO tracked_user (user_id, data) \
+                 VALUES (?1, ?2) \
+                 ON CONFLICT (user_id) DO UPDATE SET data = ?2",
+            )?;
+            for (u, dirty) in &users {
+                let user_id = this.encode_key("tracked_users", u.as_bytes());
+                let tracked = TrackedUser { user_id: u.clone(), dirty: *dirty };
+                let data = this.serialize_value_row("tracked_user", &[&user_id], &tracked)?;
+                stmt.execute((user_id, data))?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn get_device(
@@ -1624,29 +2160,44 @@ impl CryptoStore for SqliteCryptoStore {
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> Result<Option<DeviceData>> {
-        let user_id = self.encode_key("device", user_id.as_bytes());
-        let device_id = self.encode_key("device", device_id.as_bytes());
-        Ok(self
-            .read()
-            .await?
-            .get_device(user_id, device_id)
-            .await?
-            .map(|value| self.deserialize_value(&value))
-            .transpose()?)
+        let user_key = self.encode_key("device", user_id.as_bytes());
+        let device_key = self.encode_key("device", device_id.as_bytes());
+        let Some(value) =
+            self.read().await?.get_device(user_key.clone(), device_key.clone()).await?
+        else {
+            return Ok(None);
+        };
+        let device: DeviceData =
+            self.deserialize_value_row("device", &[user_key.deref(), device_key.deref()], &value)?;
+        if self.encode_key("device", device.user_id().as_bytes()).deref() != user_key.deref()
+            || self.encode_key("device", device.device_id().as_bytes()).deref()
+                != device_key.deref()
+        {
+            return Err(Error::RelocatedBlob);
+        }
+        Ok(Some(device))
     }
 
     async fn get_user_devices(
         &self,
         user_id: &UserId,
     ) -> Result<HashMap<OwnedDeviceId, DeviceData>> {
-        let user_id = self.encode_key("device", user_id.as_bytes());
+        let user_key = self.encode_key("device", user_id.as_bytes());
         self.read()
             .await?
-            .get_user_devices(user_id)
+            .get_user_devices(user_key.clone())
             .await?
             .into_iter()
-            .map(|value| {
-                let device: DeviceData = self.deserialize_value(&value)?;
+            .map(|(device_key, value)| {
+                let device: DeviceData =
+                    self.deserialize_value_row("device", &[user_key.deref(), &device_key], &value)?;
+                if self.encode_key("device", device.user_id().as_bytes()).deref()
+                    != user_key.deref()
+                    || self.encode_key("device", device.device_id().as_bytes()).deref()
+                        != device_key.as_slice()
+                {
+                    return Err(Error::RelocatedBlob);
+                }
                 Ok((device.device_id().to_owned(), device))
             })
             .collect()
@@ -1662,14 +2213,16 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn get_user_identity(&self, user_id: &UserId) -> Result<Option<UserIdentityData>> {
-        let user_id = self.encode_key("identity", user_id.as_bytes());
-        Ok(self
-            .read()
-            .await?
-            .get_user_identity(user_id)
-            .await?
-            .map(|value| self.deserialize_value(&value))
-            .transpose()?)
+        let user_key = self.encode_key("identity", user_id.as_bytes());
+        let Some(value) = self.read().await?.get_user_identity(user_key.clone()).await? else {
+            return Ok(None);
+        };
+        let identity: UserIdentityData =
+            self.deserialize_value_row("identity", &[user_key.deref()], &value)?;
+        if self.encode_key("identity", identity.user_id().as_bytes()).deref() != user_key.deref() {
+            return Err(Error::RelocatedBlob);
+        }
+        Ok(Some(identity))
     }
 
     async fn is_message_known(
@@ -1684,14 +2237,13 @@ impl CryptoStore for SqliteCryptoStore {
         &self,
         request_id: &TransactionId,
     ) -> Result<Option<GossipRequest>> {
-        let request_id = self.encode_key("key_requests", request_id.as_bytes());
-        Ok(self
-            .read()
-            .await?
-            .get_outgoing_secret_request(request_id)
-            .await?
-            .map(|(value, sent_out)| self.deserialize_key_request(&value, sent_out))
-            .transpose()?)
+        let request_key = self.encode_key("key_requests", request_id.as_bytes());
+        let Some((value, sent_out)) =
+            self.read().await?.get_outgoing_secret_request(request_key.clone()).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.deserialize_key_request_row(&value, sent_out, request_key.deref())?))
     }
 
     async fn get_secret_request_by_info(
@@ -1699,13 +2251,12 @@ impl CryptoStore for SqliteCryptoStore {
         key_info: &SecretInfo,
     ) -> Result<Option<GossipRequest>> {
         let key_info = self.encode_key("key_requests", key_info.as_key());
-        Ok(self
-            .read()
-            .await?
-            .get_secret_request_by_info(key_info)
-            .await?
-            .map(|(value, sent_out)| self.deserialize_key_request(&value, sent_out))
-            .transpose()?)
+        let Some((request_id, value, sent_out)) =
+            self.read().await?.get_secret_request_by_info(key_info).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.deserialize_key_request_row(&value, sent_out, &request_id)?))
     }
 
     async fn get_unsent_secret_requests(&self) -> Result<Vec<GossipRequest>> {
@@ -1713,37 +2264,51 @@ impl CryptoStore for SqliteCryptoStore {
             .await?
             .get_unsent_secret_requests()
             .await?
-            .iter()
-            .map(|value| {
-                let request = self.deserialize_key_request(value, false)?;
-                Ok(request)
-            })
+            .into_iter()
+            .map(|(request_id, value)| self.deserialize_key_request_row(&value, false, &request_id))
             .collect()
     }
 
     async fn delete_outgoing_secret_requests(&self, request_id: &TransactionId) -> Result<()> {
         let request_id = self.encode_key("key_requests", request_id.as_bytes());
-        Ok(self.write().await?.delete_key_request(request_id).await?)
+        self.write_txn(move |txn, _| {
+            txn.execute("DELETE FROM key_requests WHERE request_id = ?", (request_id,))?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn get_secrets_from_inbox(
         &self,
         secret_name: &SecretName,
     ) -> Result<Vec<Zeroizing<String>>> {
-        let secret_name = self.encode_key("secrets_inbox", secret_name.to_string());
+        let secret_name_key = self.encode_key("secrets_inbox", secret_name.to_string());
 
         self.read()
             .await?
-            .get_secrets_from_inbox(secret_name)
+            .get_secrets_from_inbox(secret_name_key.clone())
             .await?
             .into_iter()
-            .map(|value| self.deserialize_json(value.as_ref()).map(|value: String| value.into()))
+            .map(|value| {
+                self.deserialize_json_row::<String>(
+                    "secrets_inbox",
+                    &[secret_name_key.deref()],
+                    value.as_ref(),
+                )
+                .map(|value| value.into())
+            })
             .collect()
     }
 
     async fn delete_secrets_from_inbox(&self, secret_name: &SecretName) -> Result<()> {
         let secret_name = self.encode_key("secrets_inbox", secret_name.to_string());
-        self.write().await?.delete_secrets_from_inbox(secret_name).await
+        self.write_txn(move |txn, _| {
+            txn.execute("DELETE FROM secrets_inbox WHERE secret_name = ?", (secret_name,))?;
+            Ok(())
+        })
+        .await?;
+        Ok(())
     }
 
     async fn get_withheld_info(
@@ -1751,42 +2316,54 @@ impl CryptoStore for SqliteCryptoStore {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<Option<RoomKeyWithheldEntry>> {
-        let room_id = self.encode_key("direct_withheld_info", room_id);
-        let session_id = self.encode_key("direct_withheld_info", session_id);
+        let room_key = self.encode_key("direct_withheld_info", room_id);
+        let session_key = self.encode_key("direct_withheld_info", session_id);
 
-        self.read()
+        let Some(value) = self
+            .read()
             .await?
-            .get_direct_withheld_info(session_id, room_id)
+            .get_direct_withheld_info(session_key.clone(), room_key.clone())
             .await?
-            .map(|value| {
-                let info = self.deserialize_json::<RoomKeyWithheldEntry>(&value)?;
-                Ok(info)
-            })
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let info: RoomKeyWithheldEntry = self.deserialize_json_row(
+            "direct_withheld_info",
+            &[session_key.deref(), room_key.deref()],
+            &value,
+        )?;
+        Ok(Some(info))
     }
 
     async fn get_withheld_sessions_by_room_id(
         &self,
         room_id: &RoomId,
     ) -> matrix_sdk_crypto::store::Result<Vec<RoomKeyWithheldEntry>, Self::Error> {
-        let room_id = self.encode_key("direct_withheld_info", room_id);
+        let room_key = self.encode_key("direct_withheld_info", room_id);
 
         self.read()
             .await?
-            .get_withheld_sessions_by_room_id(room_id)
+            .get_withheld_sessions_by_room_id(room_key)
             .await?
             .into_iter()
-            .map(|value| self.deserialize_json(&value))
+            .map(|(session_id, room_id_col, value)| {
+                self.deserialize_json_row(
+                    "direct_withheld_info",
+                    &[&session_id, &room_id_col],
+                    &value,
+                )
+            })
             .collect()
     }
 
     async fn get_room_settings(&self, room_id: &RoomId) -> Result<Option<RoomSettings>> {
-        let room_id = self.encode_key("room_settings", room_id.as_bytes());
-        let Some(value) = self.read().await?.get_room_settings(room_id).await? else {
+        let room_key = self.encode_key("room_settings", room_id.as_bytes());
+        let Some(value) = self.read().await?.get_room_settings(room_key.clone()).await? else {
             return Ok(None);
         };
 
-        let settings = self.deserialize_value(&value)?;
+        let settings: RoomSettings =
+            self.deserialize_value_row("room_settings", &[room_key.deref()], &value)?;
 
         return Ok(Some(settings));
     }
@@ -1796,14 +2373,29 @@ impl CryptoStore for SqliteCryptoStore {
         room_id: &RoomId,
         user_id: &UserId,
     ) -> Result<Option<StoredRoomKeyBundleData>> {
-        let room_id = self.encode_key("received_room_key_bundle", room_id);
-        let user_id = self.encode_key("received_room_key_bundle", user_id);
-        self.read()
+        let room_key = self.encode_key("received_room_key_bundle", room_id);
+        let user_key = self.encode_key("received_room_key_bundle", user_id);
+        let Some(value) = self
+            .read()
             .await?
-            .get_received_room_key_bundle(room_id, user_id)
+            .get_received_room_key_bundle(room_key.clone(), user_key.clone())
             .await?
-            .map(|value| self.deserialize_value(&value))
-            .transpose()
+        else {
+            return Ok(None);
+        };
+        let bundle: StoredRoomKeyBundleData = self.deserialize_value_row(
+            "received_room_key_bundle",
+            &[room_key.deref(), user_key.deref()],
+            &value,
+        )?;
+        if self.encode_key("received_room_key_bundle", &bundle.bundle_data.room_id).deref()
+            != room_key.deref()
+            || self.encode_key("received_room_key_bundle", &bundle.sender_user).deref()
+                != user_key.deref()
+        {
+            return Err(Error::RelocatedBlob);
+        }
+        Ok(Some(bundle))
     }
 
     async fn has_downloaded_all_room_keys(&self, room_id: &RoomId) -> Result<bool> {
@@ -1815,12 +2407,19 @@ impl CryptoStore for SqliteCryptoStore {
         &self,
         room_id: &RoomId,
     ) -> Result<Option<RoomPendingKeyBundleDetails>> {
-        let room_id = self.encode_key("rooms_pending_key_bundle", room_id.as_bytes());
-        let Some(value) = self.read().await?.get_room_pending_key_bundle(room_id).await? else {
+        let room_key = self.encode_key("rooms_pending_key_bundle", room_id.as_bytes());
+        let Some(value) = self.read().await?.get_room_pending_key_bundle(room_key.clone()).await?
+        else {
             return Ok(None);
         };
 
-        let details = self.deserialize_value(&value)?;
+        let details: RoomPendingKeyBundleDetails =
+            self.deserialize_value_row("rooms_pending_key_bundle", &[room_key.deref()], &value)?;
+        if self.encode_key("rooms_pending_key_bundle", details.room_id.as_bytes()).deref()
+            != room_key.deref()
+        {
+            return Err(Error::RelocatedBlob);
+        }
         Ok(Some(details))
     }
 
@@ -1828,18 +2427,29 @@ impl CryptoStore for SqliteCryptoStore {
         let details = self.read().await?.get_all_rooms_pending_key_bundle().await?;
         let room_ids = details
             .into_iter()
-            .map(|value| self.deserialize_value(&value))
+            .map(|(room_key, value)| {
+                let details: RoomPendingKeyBundleDetails =
+                    self.deserialize_value_row("rooms_pending_key_bundle", &[&room_key], &value)?;
+                if self.encode_key("rooms_pending_key_bundle", details.room_id.as_bytes()).deref()
+                    != room_key.as_slice()
+                {
+                    return Err(Error::RelocatedBlob);
+                }
+                Ok(details)
+            })
             .collect::<Result<_, _>>()?;
         Ok(room_ids)
     }
 
     async fn get_custom_value(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        if key == crate::integrity::MANIFEST_KV_KEY {
+            return Err(Error::Integrity("reserved_key"));
+        }
         let Some(serialized) = self.read().await?.get_kv(key).await? else {
             return Ok(None);
         };
-        let value = if let Some(cipher) = &self.store_cipher {
-            let encrypted = rmp_serde::from_slice(&serialized)?;
-            cipher.decrypt_value_data(encrypted)?
+        let value = if self.store_cipher.is_some() {
+            self.decode_row("kv", &[key.as_bytes()], &serialized)?.to_vec()
         } else {
             serialized
         };
@@ -1848,25 +2458,33 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn set_custom_value(&self, key: &str, value: Vec<u8>) -> Result<()> {
-        let serialized = if let Some(cipher) = &self.store_cipher {
-            let encrypted = cipher.encrypt_value_data(value)?;
-            rmp_serde::to_vec_named(&encrypted)?
+        if key == crate::integrity::MANIFEST_KV_KEY {
+            return Err(Error::Integrity("reserved_key"));
+        }
+        let serialized = if self.store_cipher.is_some() {
+            self.encode_row("kv", &[key.as_bytes()], &value)?
         } else {
             value
         };
-
-        self.write().await?.set_kv(key, serialized).await?;
+        let key = key.to_owned();
+        self.write_txn(move |txn, _| {
+            txn.set_kv(&key, &serialized)?;
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
     async fn remove_custom_value(&self, key: &str) -> Result<()> {
+        if key == crate::integrity::MANIFEST_KV_KEY {
+            return Err(Error::Integrity("reserved_key"));
+        }
         let key = key.to_owned();
-        self.write()
-            .await?
-            .interact(move |conn| conn.execute("DELETE FROM kv WHERE key = ?1", (&key,)))
-            .await
-            .map_err(map_interact_err)
-            .flatten()?;
+        self.write_txn(move |txn, _| {
+            txn.execute("DELETE FROM kv WHERE key = ?1", (&key,))?;
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
@@ -1919,7 +2537,8 @@ impl CryptoStore for SqliteCryptoStore {
     async fn next_batch_token(&self) -> Result<Option<String>, Self::Error> {
         let conn = self.read().await?;
         if let Some(token) = conn.get_kv("next_batch_token").await? {
-            let maybe_token: Option<String> = self.deserialize_value(&token)?;
+            let maybe_token: Option<String> =
+                self.deserialize_value_row("kv", &[b"next_batch_token"], &token)?;
             Ok(maybe_token)
         } else {
             Ok(None)

@@ -3,12 +3,24 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check out repository under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - name: Scan tracked tree
-        run: bash tools/check_public_hygiene.sh tree
+          persist-credentials: false
+      - name: Check out trusted hygiene script from base ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: .trusted-tools
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Scan tracked tree with trusted hygiene script
+        run: bash .trusted-tools/tools/check_public_hygiene.sh tree
