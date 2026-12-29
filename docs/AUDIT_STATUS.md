@@ -15,7 +15,7 @@ No High or Critical findings are open.
 ## Changes since the first triage
 
 - **#57 fixed:** indigo-framing host decode now matches encode (PR #42, published as 0.1.0-alpha.4).
-- **#38 fixed:** `--all-features` build compiles (PR #44).
+- **#38 fixed:** `--all-features` build compiles (PR #44, commit cb37c9f).
 
 ## Supported configurations
 
