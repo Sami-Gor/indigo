@@ -2,6 +2,8 @@
 
 Date: 2026-12-22
 
+Note: pin references in this report reflect the state at time of writing.
+
 > **Historical snapshot (Stage 1 closeout).** Statements below about Stage 2
 > describe the state at this date. Stage 2 was subsequently completed through
 > CP4 and landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f` (see `README.md` and

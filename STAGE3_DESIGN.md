@@ -7,8 +7,8 @@
 - **Reviewers:** Approved by project owner
 
 Stage 3 builds on the complete Stage 2 client (CP0–CP4: auth, E2EE, encrypted
-`SqliteCryptoStore`, minimal sync, spec-correct SAS, explicit-only trust and
-cross-signing status). It does not alter Stage 2 crypto primitives: SAS remains
+`SqliteCryptoStore`, minimal sync, SAS simulation (see #13), explicit-only
+trust and cross-signing status). It does not alter Stage 2 crypto primitives: SAS remains
 vodozemac X25519 + HKDF-SHA256 + SAS MAC, and Olm/Megolm continues to be owned
 by `indigo-core`.
 
@@ -163,10 +163,12 @@ store write and after each encryption/send step.
 passphrase; no second key hierarchy and no new KDF). Queue records live in the
 same owner-scoped encrypted area under `/data/indigo-core` (a queue table in
 the existing store if schema ownership allows, otherwise
-`/data/indigo-core/outbox.sqlite3` opened with the same `StoreCipher`). The
-unlock passphrase/derived key exists only in the zeroizing `SecretString`
-owned by `indigo-core` and is wiped on close/exit and rejected by the Stage 2
-guard/lock on wrong passphrase (`E_STORE_UNLOCK`, `E_STORE_BUSY`).
+`/data/indigo-core/outbox.sqlite3` opened with the same `StoreCipher`). In
+production the unlock passphrase/derived key exists in the zeroizing
+`SecretString` owned by `indigo-core` and is wiped on close/exit and rejected
+by the Stage 2 guard/lock on wrong passphrase (`E_STORE_UNLOCK`,
+`E_STORE_BUSY`). Test builds read `unlock_passphrase` in plaintext from
+`/etc/indigo/test-config.json` (throwaway test configuration only).
 
 **Ordering:** strict per-room FIFO by `queue_id`/`created_at_ms`; at most one
 `InFlight` record per room. A retrying head-of-line record blocks later sends

@@ -1,8 +1,9 @@
 # Security Policy
 
 This policy covers the code in this repository: `indigo-core`, `indigo-net`,
-`indigo-ui`, `xtask`, and the build/test scripts. The full threat model and
-security-gate history live in [THREAT_MODEL.md](THREAT_MODEL.md).
+`indigo-ui`, `indigo-view-model`, `indigo-framing`, `xtask`, and the
+build/test scripts. The full threat model and security-gate history live in
+[THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Reporting a Vulnerability
 
@@ -35,11 +36,14 @@ No fixed response time is promised.
 | Version | Supported |
 | --- | --- |
 | `main` (latest commit) | Yes — security fixes land here |
-| Tagged releases | None published yet |
+| Tagged releases | `indigo-framing` 0.1.0-alpha.4 is published on crates.io; repo prereleases exist through `v0.1.0-alpha.3`. No other crate is published. |
 
 Only the current tip of `main` receives security fixes. This is pre-1.0 active
-development; there are no backport branches or released versions to patch at
-this time.
+development; there are no backport branches or stable released versions to
+patch at this time.
+
+Audit fix #57 (framing decode/encode host mismatch) was fixed in
+`indigo-framing` 0.1.0-alpha.4.
 
 ## Security Architecture & Threat Model Notes
 
@@ -181,11 +185,19 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   and the invariant fails closed against rollback. An overflow of the epoch
   counter also fails closed.
 - Scope note: this detects rollback of `session.enc` while `session-epoch`
-  stays at the newer value. The epoch file is plaintext and not
-  cryptographically authenticated; its integrity relies on the
-  `/data/indigo-core` boundary. Rolling the whole `/data` volume back to an
-  older snapshot that contains both files consistently is outside what this
-  in-app check can observe.
+  stays at the newer value. The accepted baseline is mirrored in
+  `/data/indigo-core/session-epoch.manifest`, a MAC-sealed manifest (epoch
+  header plus MAC under the session cipher; see
+  `indigo-core/src/store.rs` around lines 36-46 and 334-363). A zeroed or
+  lowered epoch file cannot reset a positive sealed baseline.
+- The crypto store has its own manifest plus external-anchor rollback check
+  (`indigo-core/src/store.rs:22-30`,
+  `vendor/matrix-sdk-sqlite/src/integrity.rs:1-11`). The outbox has no
+  rollback manifest or deletion/rollback detection yet (#54).
+- Scope limit: rolling the whole `/data` volume back to a consistent older
+  snapshot that includes `session.enc`, `session-epoch`, the sealed manifest,
+  the crypto-store manifest/anchor, and outbox records is outside what these
+  in-app checks can observe.
 
 ### Memory hygiene
 
@@ -227,6 +239,7 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 - Vulnerabilities in upstream dependencies (e.g. `matrix-sdk-crypto`, `ruma`,
   `rustls`, `ring`, or vendored crates): please report those upstream. A heads-up
   to us so we can bump `Cargo.lock` is still welcome.
-- Whole-volume rollback of `/data` to a consistent older snapshot containing
-  both `session.enc` and `session-epoch` (see the scope note above).
+- Whole-volume rollback of `/data` to a consistent older snapshot (see the
+  scope note above), including the session, crypto-store, and outbox state;
+  the outbox currently has no rollback detection (#54).
 - Issues in VioletOS itself; report those to the VioletOS maintainers.

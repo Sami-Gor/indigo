@@ -4,7 +4,7 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
 
 - **Platform pin (Stage 1 combined):** VioletOS
   `Immortal-Protocols/VioletOS` commit
-  **`23da419e3160384100f50df33b4c36ab7ba1661a`** (branch
+  **`262b9f2ac2a462dc34b758f72cc566b5e422dd0c`** (branch
   `indigo-phase1-combined`), the merge of `entropy-trusted-source`
   (`b9a728a472cd60869979e947c5f87603a555c179`) and
   `ipc-capability-scoped` (`f5e210f1b5e9d8bba0011693a86d58f04e306958`)
@@ -25,8 +25,8 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   password/token login and session restore through `indigo-net` against a
   local throwaway test homeserver, minimal classic `GET /v3/sync` parse and
   `next_batch` persistence, `/keys/query` cross-signing status,
-  spec-correct `m.sas.v1` SAS (vodozemac ephemeral X25519 + HKDF-SHA256,
-  explicit-only confirmation; mismatch/timeout -> Unverified), and a QEMU
+  SAS simulation (see #13) using vodozemac ephemeral X25519 + HKDF-SHA256,
+  explicit-only confirmation; mismatch/timeout -> Unverified, and a QEMU
   two-boot round-trip proving trust and `next_batch` survive reboot. A
   minimal `indigo-ui` framebuffer view exists (Gate 3C emulator evidence uses
   deterministic fixtures) and the Stage 3 host-side modules (backoff,
@@ -39,8 +39,9 @@ Phase 1 threat model and security gate (Stage 0 baseline; Stage 1 QEMU-only isol
   (L1..L5, run in `.github/workflows/stage3-e2e.yml`): initial ViewModel
   delivery/rendering, typed `SendMessage` + ACK, fail-closed rejection of an
   oversized frame and clean exits with no content/identifier leakage. Suites:
-  indigo-core 116, indigo-net 40, indigo-ui 33, indigo-view-model 5, xtask
-  12 (default workspace; the live proof probe adds a feature-gated UI test);
+  indigo-core 166, indigo-net 57, indigo-ui 52, indigo-view-model 7, xtask
+  44, indigo-framing 8 (334 tests, 0 failed; the live proof probe adds a
+  feature-gated UI test);
   CP4 guest-log and `/data` plaintext scans report 0 hits. Live UI IPC remains
   **emulator-only and unverified on hardware**; all handset gates remain OPEN.
   The optional post-merge host smoke was skipped after the throwaway test
@@ -173,7 +174,7 @@ Other planned controls:
 ## 4. Stage 0 controls actually implemented and verified (historical baseline)
 
 Historical Stage 0 snapshot (Rust 1.91.1 / VioletOS `d9f05704`); the current
-toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
+toolchain pin is Rust 1.98.1 and the current VioletOS pin is `262b9f2a`
 (see `README.md` and `STAGE2_DESIGN.md`).
 
 | Control | Evidence |
@@ -194,7 +195,7 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 | Live separate-app UI manifest pair (`indigo-core`: `ipc: connect indigo-net` + `ipc: accept indigo-ui`; `indigo-ui`: `caps:` empty + `ipc: connect indigo-core`) packaged into the live-IPC QEMU image; existing Stage 1/CP/Stage 3 E2E/3C fixture manifests unchanged | `stage3-live-apps/*/manifest.txt`; host manifest test; `cargo xtask package stage3-live-ipc`; `cargo xtask live-ipc-e2e` L1..L5 (`started /apps/indigo-core as pid`, `started /apps/indigo-ui as pid`, distinct PIDs; emulator only) |
 | `indigo-core` cannot open network sockets: AF_INET TCP and UDP both fail with `EACCES` (errno 13); `indigo-net` is the only app holding `Cap::Net` | QEMU guest log: `indigo-core: network_denied=true tcp_errno=13 udp_errno=13 expected=EACCES`; `[open] policy: indigo-core (pid 116) may not use net` |
 | `indigo-core` <-> `indigo-net` channel over `/dev/violet/ipc/listen/indigo-net` and `/dev/violet/ipc/connect/indigo-net`; runtime injects peer identity | `indigo-net: peer=indigo-core identity=ok`; `indigo-core: ipc_connected=true ... peer=indigo-net cap_net=false` |
-| Bounded request/response framing (max request 1 KiB, max response body 64 KiB), reject oversize before allocation | `indigo-core/src/framing.rs`, `indigo-net/src/framing.rs`; guest `framing_bounds max_request=1024 max_response_body=65536`; host unit tests |
+| Bounded request/response framing (max request 1 KiB, max response body 64 KiB), reject oversize before allocation | `framing/src/lib.rs` (published as `indigo-framing` 0.1.0-alpha.4; re-exported by `indigo-net/src/framing.rs`); guest `framing_bounds max_request=1024 max_response_body=65536`; host unit tests |
 | Zeroization on secret buffers (`zeroize` crate, explicit wipe and Drop) | `indigo-core/src/secret.rs`; guest `indigo-core: ipc_response ... has_versions=true zeroized=true`; host unit test |
 | Egress guard blocks loopback/private/link-local/CGNAT/multicast/reserved/IPv4-mapped addresses; validates every DNS A record and pins the chosen IP (DNS rebinding defence); refuses redirects | `indigo-net/src/egress.rs`, `indigo-net/src/bin/indigo-net.rs`; guest logs `egress_guard_selftest blocked=14 ...`, `egress_blocked target=127.0.0.1 ... reason=loopback`, `...10.0.0.1... reason=private`, `...169.254.169.254... reason=link-local`, `...localhost resolved=127.0.0.1 reason=loopback connect_attempted=false`; host unit tests |
 | rustls TLS 1.3 (bundled roots, certificate/hostname validation) proxy of `GET /_matrix/client/versions` returning HTTP 200 to `indigo-core` | Guest: `indigo-net: proxy status=200 path=/_matrix/client/versions host=matrix.org body_bytes=1627 tls=TLSv1.3 peer=198.18.0.5:443 egress_check=passed`; `indigo-core: ipc_response status=200 ... has_versions=true zeroized=true` |
@@ -220,11 +221,13 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
 - **Sync and trust:** minimal classic `GET /v3/sync` parse (bounded, body
   wiped) with `next_batch` persisted in the encrypted crypto store,
   `OlmMachine::receive_sync_changes` for to-device/device-list changes,
-  `/keys/query` cross-signing status; spec-correct `m.sas.v1` SAS using
+  `/keys/query` cross-signing status; SAS simulation (see #13) using
   vodozemac ephemeral X25519 + HKDF-SHA256; explicit-only confirmation,
   mismatch/timeout abort to Unverified; QEMU two-boot round-trip proves
   trust + `next_batch` survive reboot (CP4 pre-rewrite commits, no longer available; merged on
   `main` at `8088c7fa736e2cffb98214be139acda637cef84f`).
+- **Known verification limits:** SAS is a local simulation pending #13, and
+  the saved verification flag (#45) is not yet tied to a real peer.
 - **Secrecy evidence:** CP4 saved guest-log scans (boot1 + boot2) and `/data`
   plaintext scans report 0 hits; CL-strict response parser test
   (`declared_content_length_truncated_by_early_eof_is_an_error`) is green.
@@ -264,10 +267,20 @@ toolchain pin is Rust 1.98.1 and the current VioletOS pin is `23da419e`
   display/frame budget, Gate 3D, Fogona/Moto G Pure) remain unrun/unverified;
   emulator-only and handset gates remain OPEN.
 
+## 4d. Accepted risks
+
+| ID | What it is | Why accepted | What would change the decision |
+|---|---|---|---|
+| #39 | Internal worktree names such as `$HOME/indigo-agent-*` appear in docs and scripts. | They are shell-variable worktree names, not absolute host paths or secrets; the hygiene scan passes. | If they become absolute paths, embed user/host identifiers, or a publishing policy prohibits them. |
+| #40 | Release tag `v0.1.0-alpha.3` is annotated but unsigned. | There is no release-signing policy or signing-key workflow yet; pre-1.0 alpha tags rely on GitHub repository controls and release notes. | Before a production/stable release, or when a maintainer signing key and verification workflow exist: require signed tags and document verification. |
+| #41 | Older pre-rewrite commits/refs remain fetchable by SHA. | Current tree and history scans are clean (51 commits, no leaks); the old refs were reviewed earlier and contained no secrets. GitHub Support ticket #5207035 covers stale refs. | If a rescan finds secret material, or if the stale refs are restored/changed. |
+| #63 | Host-side session/key files inherit default umask modes (typically 0644/0755) rather than chmod 0600/0700 (`indigo-core/src/store.rs:58-60`). | VioletOS `/data` is owner-scoped by the file bridge and has no POSIX mode bits, so modes are enforced by the OS boundary rather than chmod; contents are encrypted at rest. | If session/key files become reachable beyond the app boundary, if host development/test threat assumptions change, or if VioletOS `/data` gains POSIX modes. |
+| #67 | Minimal sync filter ignores `timeline.limited` and `prev_batch` (`indigo-core/src/sync.rs:1-6`). | The parser is intentionally a minimal E2EE-only sync parser with a bounded timeline (`MAX_TIMELINE_EVENTS = 8`); full timeline/backfill handling is outside this path. | If timeline-gap/pagination semantics become required for correctness or a later sync/backfill feature. |
+
 ## 5. Stage 0 security findings and blockers (historical)
 
 Both Stage 0 blockers below were resolved by the combined VioletOS pin
-`23da419e` at Stage 1 (see §4a); the text is retained as the record of why
+`262b9f2a` at Stage 1 (see §4a); the text is retained as the record of why
 the prerequisites were required.
 
 ### Blocker A — entropy provenance is not a secure root
@@ -353,7 +366,7 @@ the prerequisites were required.
 
 ## 6. Security gates by stage
 
-- **Stage 1 gate — met on QEMU (combined VioletOS `23da419e`):**
+- **Stage 1 gate — met on QEMU (combined VioletOS `262b9f2a`):**
   enforceable crypto-core/net-worker separation, egress guard blocking
   private/loopback/link-local and DNS rebinding/redirects, bounded channels,
   zeroized secrets, and validated seed provenance.
@@ -393,7 +406,7 @@ Fogona image built from the shared factory firmware cache. The Moto G Pure
 and Moto G Play 2024 handset gates remain unverified.
 
 **Current verdict:** Stage 0 guest functionality, the Stage 1 QEMU-only
-isolation proof (combined VioletOS `23da419e`), and **Stage 2 complete
+isolation proof (combined VioletOS `262b9f2a`), and **Stage 2 complete
 through CP4** (landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) pass on QEMU. Entropy
 provenance is resolved on QEMU via the privileged `virtio-rng` producer and
 capability-scoped IPC resolves the app-level isolation primitive on QEMU;
