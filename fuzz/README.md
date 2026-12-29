@@ -29,8 +29,11 @@ cargo install cargo-fuzz
 cargo +nightly fuzz run protocol_decode -- -runs=10000
 ```
 
-`fuzz/corpus` and `fuzz/artifacts` are local, ignored scratch output generated
-by `cargo-fuzz`; do not commit them. The deterministic property tests in
+`fuzz/corpus/protocol_decode/` is tracked so each run starts from prior
+coverage; new units are written there automatically, so commit them when they
+add coverage. `fuzz/artifacts/` and `fuzz/target/` stay ignored.
+
+The deterministic property tests in
 `indigo-core/tests/protocol_v3_properties.rs`,
 `indigo-core/tests/ui_ipc_properties.rs`, and
 `indigo-net/tests/protocol_v3_properties.rs` cover the same decoder and queue

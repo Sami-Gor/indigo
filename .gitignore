@@ -8,5 +8,7 @@
 *.pid
 /probe-guest.log
 __pycache__/
-/fuzz/corpus/
+/fuzz/corpus/*
+!/fuzz/corpus/protocol_decode/
 /fuzz/artifacts/
+/fuzz/target/
