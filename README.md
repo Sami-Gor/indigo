@@ -15,6 +15,11 @@
 ![Stage 3: emulator-verified; handset open](https://img.shields.io/badge/stage-3%20emulator--verified%3B%20handset%20open-yellow)
 ![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20Indigo-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/skylinelab)
+[![crates.io](https://img.shields.io/crates/v/indigo-framing?label=indigo-framing)](https://crates.io/crates/indigo-framing)
+[![docs.rs](https://docs.rs/indigo-framing/badge.svg)](https://docs.rs/indigo-framing)
+[![CodeQL](https://github.com/Sami-Gor/indigo/actions/workflows/codeql.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/codeql.yml)
+[![Secret scan](https://github.com/Sami-Gor/indigo/actions/workflows/secret-scan.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/secret-scan.yml)
+[![Public hygiene](https://github.com/Sami-Gor/indigo/actions/workflows/public-hygiene.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/public-hygiene.yml)
 
 An end-to-end-encrypted Matrix client for VioletOS.
 
