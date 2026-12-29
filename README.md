@@ -20,6 +20,7 @@
 [![CodeQL](https://github.com/Sami-Gor/indigo/actions/workflows/codeql.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/codeql.yml)
 [![Secret scan](https://github.com/Sami-Gor/indigo/actions/workflows/secret-scan.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/secret-scan.yml)
 [![Public hygiene](https://github.com/Sami-Gor/indigo/actions/workflows/public-hygiene.yml/badge.svg)](https://github.com/Sami-Gor/indigo/actions/workflows/public-hygiene.yml)
+[![OpenSSF Baseline](https://www.bestpractices.dev/projects/19004/baseline)](https://www.bestpractices.dev/projects/19004)
 
 An end-to-end-encrypted Matrix client for VioletOS.
 
