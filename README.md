@@ -34,6 +34,7 @@ and residual limits.
 |---|---|---|---|
 | `indigo-core` (`/apps/indigo-core`) | crypto-core | `ipc: connect indigo-net` in stage images; the live two-process QEMU proof manifest (`stage3-live-apps/indigo-core/manifest.txt`) adds `ipc: accept indigo-ui`; **no `Cap::Net`** | `OlmMachine` identity, one-time and Megolm keys, cross-signing/device/verification state, encrypted SqliteCryptoStore + StoreCipher session record at `/data/indigo-core`, canonical access token, decryption/encryption (plaintext never leaves this app); publishes bounded sanitized `ViewModel` updates and receives typed UI commands (`SendMessage`, `VerifyDevice`, `Redact`) over the live UI IPC channel |
 | `indigo-view-model` | shared view model + UI command schema | none (library) | Leaf crate containing the sanitized `ViewModel` types (`Status`, `LineKind`, `Line`, `ViewModel`), typed `UiCommand` schema, and their bounded JSON/envelope encoding; shared by `indigo-core` and `indigo-ui`; no keys/secrets, no network, filesystem, rendering or crypto dependencies |
+| `indigo-framing` | bounded framing codec | none (library, published on crates.io) | Standalone dependency-free codec for bounded length-prefixed request/response framing, shared by `indigo-net`; published at [0.1.0-alpha.4](https://crates.io/crates/indigo-framing/0.1.0-alpha.4) ([docs.rs](https://docs.rs/indigo-framing/0.1.0-alpha.4/)) |
 | `indigo-net` (`/apps/indigo-net`) | net-worker | `caps: net`, `ipc: accept indigo-core` | TLS 1.3 / HTTP transport, egress guard, bounded HTTP and sync request/response bytes (opaque to net; CP4 uses classic `GET /v3/sync` with a bounded query), login password and bearer token transiently in zeroizing buffers wiped on drop/error/stop |
 | `indigo-ui` | ui | `caps:` empty in the 3C fixture image; the live two-process QEMU proof manifest (`stage3-live-apps/indigo-ui/manifest.txt`) adds only `ipc: connect indigo-core`; **no `Cap::Net`, no `/data`, no key/token access** | Minimal deterministic framebuffer view (720×1600, rows <32 never written; status bar, transcript, input, on-screen keypad); renders only, never opens sockets, holds keys or reads `/data`. Live IPC client (`indigo_ui::ipc::UiClient`) receives bounded sanitized `ViewModel` updates and emits typed commands over protocol v3 (bounded outbound queue, fail-closed on malformed/oversized/unknown messages). The live path is exercised as **two separate processes** (`/apps/indigo-core` and `/apps/indigo-ui`, distinct PIDs) in the AArch64 QEMU emulator journey (`cargo xtask live-ipc-e2e`, L1..L5); the Gate 3C fixture app still defaults to deterministic fixture view models, and handset/hardware execution and full 3C sign-off remain pending/unverified |
 
@@ -119,10 +120,9 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
 
 ### Verified Baseline vs. Open Gates
 
-- **Verified baseline (host):** suites **indigo-core 116, indigo-net 40,
-  indigo-ui 33, indigo-view-model 5, xtask 12** (0 failed); `Cargo.lock` has
-  286 packages and builds use `--locked` (the UI IPC client reuses the
-  existing pinned `zeroize` crate; no new package was added).
+- **Verified baseline (host):** suites **indigo-core 166, indigo-net 57,
+  indigo-ui 52, indigo-view-model 7, xtask 44, indigo-framing 8** (334 tests,
+  0 failed); `Cargo.lock` has 287 packages and builds use `--locked`.
 - **Verified baseline (emulator, QEMU AArch64 only):** `cargo xtask
   stage3-e2e` (P1..P7), `cargo xtask live-ipc-e2e` (L1..L5, two separate
   processes), and the minimal Gate 3C fixture layout/input checks
@@ -177,10 +177,9 @@ wire buffers are zeroized; no message bodies or identifiers are logged.
     (`E_STORE_UNLOCK`).
   - **CP4** (pre-rewrite commits, no longer available; merged on `main` at `8088c7fa736e2cffb98214be139acda637cef84f`) — minimal classic
     `GET /v3/sync` parse + `next_batch` persistence in the encrypted crypto
-    store, `/keys/query` cross-signing status, spec-correct `m.sas.v1` SAS
-    (ephemeral X25519 + HKDF-SHA256 via vodozemac), explicit-only
-    device/cross-signing trust, and a QEMU two-boot round-trip proving trust
-    and `next_batch` survive reboot.
+    store, `/keys/query` cross-signing status, SAS simulation (see #13),
+    explicit-only device/cross-signing trust, and a QEMU two-boot round-trip
+    proving trust and `next_batch` survive reboot.
   - **Closeout:** AC1–AC8 met; suites **indigo-core 104, indigo-net 40**;
     saved guest-log secret scans and `/data` plaintext scans report 0 hits.
 - **Stage 3 — merged, host-side + emulator-exercised:**
@@ -226,14 +225,14 @@ Open device/handset gates: see [`Verified Baseline vs. Open Gates`](#verified-ba
   `$VIOLETOS_DIR/build/cas/musl/*/sysroot`).
 - VioletOS pinned at `262b9f2ac2a462dc34b758f72cc566b5e422dd0c`
   ([violetos-pin.txt](violetos-pin.txt)).
-- `Cargo.lock` is committed; builds use `--locked` (286 packages).
+- `Cargo.lock` is committed; builds use `--locked` (287 packages).
   `cargo audit --file Cargo.lock` reports 0 vulnerabilities, 0 warnings.
 
 ## Building
 
 > Fastest way to check the repo on a host (no QEMU, no VioletOS checkout):
 > `cargo test --locked`
-> Runs the host test suites (indigo-core 116, indigo-net 40, indigo-ui 33, indigo-view-model 5, xtask 12).
+> Runs the host test suites (indigo-core 166, indigo-net 57, indigo-ui 52, indigo-view-model 7, xtask 44, indigo-framing 8; 334 tests).
 > Emulator and handset checks are in the sections below.
 
 Prerequisites: a Rust 1.98.1 toolchain with the `aarch64-unknown-linux-musl`

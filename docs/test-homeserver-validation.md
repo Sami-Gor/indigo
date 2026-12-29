@@ -301,7 +301,7 @@ Fields (exact keys):
 A minimal standalone Rust probe was built in ignored `build/tmp/guest-probe`
 (not committed, no edits to `indigo-core`/`indigo-net`), using the pinned
 VioletOS worktree `$HOME/violetos-agent-e` at
-`23da419e3160384100f50df33b4c36ab7ba1661a` and the existing AArch64 image
+`262b9f2ac2a462dc34b758f72cc566b5e422dd0c` and the existing AArch64 image
 from `$HOME/violetos-indigo-base/build/sel4/qemu-aarch64`:
 
 1. Probe (rustls 0.23 TLS 1.3 only, roots loaded from

@@ -8,7 +8,7 @@ from `main` (pre-rewrite commit, no longer available) with `stage1-fixes` (pre-r
 (pre-rewrite commit, no longer available) merged into the branch. Current repository state: `main` at
 `8088c7fa736e2cffb98214be139acda637cef84f` (pushed); `stage2-cp4` kept locally at a pre-rewrite commit, no longer available, as the pre-merge
 rollback reference; `stage2-cp3` (pre-rewrite commit, no longer available) deleted from the remote.
-VioletOS baseline: `23da419e3160384100f50df33b4c36ab7ba1661a` in the fresh
+VioletOS baseline: `262b9f2ac2a462dc34b758f72cc566b5e422dd0c` in the fresh
 worktree `$HOME/violetos-agent-d` (no uncommitted patches; packaging
 applies only the documented test-only Home visibility patch).
 
@@ -497,9 +497,10 @@ guest and reports no key material in the log.
   The store files live under `/data/indigo-core/crypto/` (owner-scoped by the
   VioletOS file bridge `path_rule`: only the `indigo-core` app reaches
   `/data/indigo-core`; another app's access returns `ENOENT`).
-- Values/keys are encrypted by `matrix-sdk-sqlite`'s `StoreCipher` (ChaCha20-
-  Poly1305 with keys derived from the passphrase). Schema/table names and row
-  counts remain visible on disk; key/token/session contents do not.
+- Values/keys are encrypted by `matrix-sdk-sqlite`'s `StoreCipher`
+  (XChaCha20-Poly1305 with keys derived from the passphrase). Schema/table
+  names and row counts remain visible on disk; key/token/session contents do
+  not.
 - Session record: `/data/indigo-core/session.enc` written with
   `StoreCipher` (`StoreCipher::new()` exported with the same unlock passphrase
   and stored as `/data/indigo-core/session-key.enc`, or the cipher imported on
@@ -552,7 +553,7 @@ guest and reports no key material in the log.
     `start_timestamp_ms`), ≤512 bytes, written via temp file + fsync + rename
     + directory fsync; strict parse rejects wrong version/leading zeros/
     CR/extra lines/non-lowercase-hex/zero or implausibly large timestamps.
-  - Boot marker: VioletOS at `23da419e` does not mint `/tmp/.violet-boot`, and
+  - Boot marker: VioletOS at `262b9f2a` does not mint `/tmp/.violet-boot`, and
     its `/tmp` policy denies dot-names to indigo-core, while `/tmp` itself is
     a volatile in-memory layer cleared at reboot. CP2 therefore reads a valid
     `/tmp/.violet-boot` if one is ever present, else atomically mints
@@ -665,12 +666,12 @@ never bodies, event JSON, keys or tokens.
 ### 4.5 Verification, cross-signing and trust (Checkpoint 5)
 
 **Implementation note (CP4, landed):** `indigo-core/src/sas.rs` implements the
-explicit-only SAS state machine with spec-correct `m.sas.v1`
-`curve25519-hkdf-sha256` key agreement via vodozemac (ephemeral X25519 DH +
-HKDF-SHA256, 7-emoji/3-decimal derivation, explicit `confirm()`, mismatch or
-timeout -> Unverified); `indigo-core/src/trust.rs` provides conservative
-explicit-only device/cross-signing classification. The CP4 QEMU guest runs
-matching and mismatch SAS scenarios between two in-guest `SasSession`
+explicit-only SAS state machine with SAS simulation (see #13):
+`m.sas.v1` `curve25519-hkdf-sha256` key agreement via vodozemac (ephemeral
+X25519 DH + HKDF-SHA256, 7-emoji/3-decimal derivation, explicit `confirm()`,
+mismatch or timeout -> Unverified); `indigo-core/src/trust.rs` provides
+conservative explicit-only device/cross-signing classification. The CP4 QEMU
+guest runs matching and mismatch SAS scenarios between two in-guest `SasSession`
 instances using the live-authenticated user/device identity. The Matrix
 `m.key.verification.*` to-device wire transport and an independent
 second-device SAS handshake are not exercised (UNVERIFIED; see §12).
@@ -771,14 +772,14 @@ items.
 | 6 | Guest-log secrecy test; `THREAT_MODEL.md` mapping and Stage 2 record | accumulated guest-log canary scan; host redaction tests; docs review; final report |
 
 **Implementation note (post-CP4):** CP3 landed login/session restore; CP4
-delivered minimal sync parse/persist, spec-correct SAS, explicit-only trust
-and guest-log secrecy. The remaining CP5/CP6 scope was folded into CP4;
+delivered minimal sync parse/persist, SAS simulation (see #13), explicit-only
+trust and guest-log secrecy. The remaining CP5/CP6 scope was folded into CP4;
 Stage 2 ends at CP4 (`main` `8088c7fa736e2cffb98214be139acda637cef84f`).
 
 ## 8. Does any step need a VioletOS change?
 
 **No VioletOS change is required by this design.** Stage 2 uses only existing
-VioletOS capabilities: the `23da419e` capability-scoped IPC channel, boot-image
+VioletOS capabilities: the `262b9f2a` capability-scoped IPC channel, boot-image
 manifest grants (unchanged), `/dev/violet/ipc` peer identity, `/data/indigo-core`
 owner-scoped file bridge paths, `fsync`/`rename`/`mkdir`/`O_EXCL`/`kill`,
 `getrandom`, threads, Tokio epoll/eventfd/futex, and rustls TLS 1.3 with the
@@ -954,15 +955,16 @@ Landed on `main`: **`8088c7fa736e2cffb98214be139acda637cef84f`** (pushed). The C
   `matrix.org`); encrypted `StoreCipher` session persist/restore; live
   incremental sync request; wrong passphrase fails closed (`E_STORE_UNLOCK`);
   `/data` write-back verified across a two-boot QEMU round-trip.
-- **CP4 — sync, spec-correct SAS, explicit-only trust:**
+- **CP4 — sync, SAS simulation (see #13), explicit-only trust:**
   - minimal classic `GET /v3/sync` parse (bounded; response body wiped) with
     `next_batch` persisted in the encrypted crypto store; initial and
     incremental `since=` sync in the QEMU guest; to-device/device-list
     processing through `OlmMachine::receive_sync_changes`;
   - `/keys/query` cross-signing status (`cross_signing_complete=false` on the
     throwaway account);
-  - spec-correct `m.sas.v1` `curve25519-hkdf-sha256` SAS via vodozemac
-    (ephemeral X25519 + HKDF-SHA256, 7 emoji/3 decimal, HKDF-HMAC-SHA256 MAC);
+  - SAS simulation (see #13): `m.sas.v1` `curve25519-hkdf-sha256` via
+    vodozemac (ephemeral X25519 + HKDF-SHA256, 7 emoji/3 decimal,
+    HKDF-HMAC-SHA256 MAC);
   - explicit-only confirmation: matching SAS -> Verified; mismatch/timeout ->
     abort -> Unverified; no auto-confirm;
   - QEMU two-boot round-trip: verified device trust and `next_batch` survive

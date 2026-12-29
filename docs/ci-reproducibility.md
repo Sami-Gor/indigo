@@ -7,7 +7,7 @@ timing (`cargo xtask stage1`, which replaced the retired root Python runner),
 and what the ARM64 CI workflow assumes. Measurements below were taken
 on 2026-12-22 at Indigo base commit (pre-rewrite commit, no longer available; worktree HEAD was also a pre-rewrite commit, no longer available on
 branch `ci-repro`) with the VioletOS reference checkout at
-`23da419e3160384100f50df33b4c36ab7ba1661a`. Stage 1 sources are unchanged from
+`262b9f2ac2a462dc34b758f72cc566b5e422dd0c`. Stage 1 sources are unchanged from
 pre-rewrite commit, no longer available; Agent D's Stage 2 `protocol.rs` files are not in this tree yet (base
 caveat: this work sits on `ci-repro`, not on a merged `main`).
 
@@ -19,8 +19,9 @@ merged into `main` — do not treat it as merged.** The reproducible-build and
 CP2.5 sysroot changes it carried were replayed linearly onto `main` as
 pre-rewrite commits, no longer available and are present on `main` (`8088c7fa736e2cffb98214be139acda637cef84f`).
 All measurements and test counts in this document are historical for that
-Stage 1 / `ci-repro` tree; current `main` suites are indigo-core 96 /
-indigo-net 36 (0 failed).
+Stage 1 / `ci-repro` tree; current `main` suites are indigo-core 166,
+indigo-net 57, indigo-ui 52, indigo-view-model 7, xtask 44, indigo-framing 8
+(334 tests, 0 failed).
 
 **Bottom line:** Stage 1 is now **bit-reproducible across macOS arm64 and the
 Linux arm64 container**. Both `indigo-core` and `indigo-net` are byte-identical
@@ -210,7 +211,7 @@ image export/unpack 24.1 s. The tarball is deleted in the same layer, leaving
 ~228 MB of LLVM files in `/opt/llvm-18.1.8`.
 
 The two VioletOS files needed by the Stage 1 build come from a **named build
-context** `violetos`, because `23da419e3160384100f50df33b4c36ab7ba1661a` is a
+context** `violetos`, because `262b9f2ac2a462dc34b758f72cc566b5e422dd0c` is a
 local branch commit (`indigo-phase1-combined`) on the reference checkout and is
 not advertised by the public `Immortal-Protocols/VioletOS` remote (see the CI
 blocker below). The Dockerfile and the build wrapper both verify both files by
@@ -358,7 +359,7 @@ and was actually slightly faster than macOS in the fresh measurement above.)
 
 1. **Pinned VioletOS commit is not reachable from the default public remote
    (blocker for all four VioletOS jobs).**
-   `violetos-pin.txt` is `23da419e3160384100f50df33b4c36ab7ba1661a` (40 hex,
+   `violetos-pin.txt` is `262b9f2ac2a462dc34b758f72cc566b5e422dd0c` (40 hex,
    length/content valid). It is the tip of the local `indigo-phase1-combined`
    branch in the reference checkout. Verified on 2026-12-22: `git ls-remote
    https://github.com/Immortal-Protocols/VioletOS.git` advertises no `indigo-*`
