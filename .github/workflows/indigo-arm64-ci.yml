@@ -96,6 +96,8 @@ jobs:
         run: cargo test --locked -p indigo-ui
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: Check all features
+        run: cargo check --locked --workspace --all-features
 
   clippy:
     name: clippy (ARM64 Linux)
