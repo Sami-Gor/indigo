@@ -23,5 +23,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "ui_ipc_decode"
+path = "fuzz_targets/ui_ipc_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ui_ipc_frames"
+path = "fuzz_targets/ui_ipc_frames.rs"
+test = false
+doc = false
+bench = false
+
 [profile.release]
 debug = true
