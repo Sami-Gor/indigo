@@ -931,7 +931,10 @@ mod stage2_cp3 {
     }
 }
 
-#[cfg(all(any(feature = "cp4-proof", feature = "e2e-proof"), not(feature = "stage1-proof"), not(feature = "cp1-proof")))]
+#[cfg(any(
+    feature = "e2e-proof",
+    all(feature = "cp4-proof", not(feature = "stage1-proof"), not(feature = "cp1-proof"))
+))]
 #[allow(dead_code)]
 mod stage2_cp4 {
     //! Stage 2 Checkpoint 4 QEMU probe: minimal sync + explicit-only SAS
