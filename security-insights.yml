@@ -1,0 +1,120 @@
+# Security Insights for the Indigo project (OpenSSF Security Insights schema 2.2.0).
+# Only values documented in repository files were filled; fields that could not
+# be verified are omitted with a comment rather than guessed.
+
+header:
+  schema-version: 2.2.0
+  last-reviewed: '2026-12-29'
+  last-updated: '2026-12-29'
+  url: https://raw.githubusercontent.com/Sami-Gor/indigo/main/security-insights.yml
+
+project:
+  name: Indigo
+  # homepage: omitted — no project homepage/website URL is documented in the
+  #   repo (README.md links only a Ko-fi funding page and a Vimeo demo).
+  # sbom: omitted — no SBOM file or SBOM URL is published in the repository
+  #   (schema 2.2.0 defines no sbom field; recorded here for clarity).
+  administrators:
+    # @Sami-Gor is the maintainer named in SECURITY.md. Optional contact
+    # fields affiliation and email are omitted: neither is documented in the repo.
+    - name: Sami-Gor
+      primary: true
+      social: https://github.com/Sami-Gor
+  repositories:
+    - name: indigo
+      url: https://github.com/Sami-Gor/indigo
+      comment: >-
+        Main Indigo repository: Rust workspace (indigo-core, indigo-net,
+        indigo-ui, indigo-view-model, indigo-framing, xtask), VioletOS app
+        manifests, build/test scripts, fuzz targets and docs.
+  vulnerability-reporting:
+    reports-accepted: true
+    # bug-bounty-available: false — SECURITY.md describes no bug bounty program.
+    bug-bounty-available: false
+    # bug-bounty-program: omitted — no bug bounty program exists, so there is
+    #   no program URL to link.
+    # pgp-key: omitted — no PGP/GPG public key is published in the repository
+    #   and SECURITY.md offers no PGP channel.
+    policy: https://github.com/Sami-Gor/indigo/blob/main/SECURITY.md
+    contact:
+      # SECURITY.md directs reporters to GitHub Security Advisories; the
+      # maintainer @Sami-Gor is the fallback contact. No email address is
+      # documented, so the optional email field is omitted.
+      name: Sami-Gor
+      primary: true
+      social: https://github.com/Sami-Gor
+    comment: >-
+      Report suspected vulnerabilities privately through GitHub Security
+      Advisories: https://github.com/Sami-Gor/indigo/security/advisories/new
+      (fallback: contact the maintainer @Sami-Gor on GitHub). No fixed response
+      time is promised (SECURITY.md).
+    in-scope:
+      - indigo-core
+      - indigo-net
+      - indigo-ui
+      - indigo-view-model
+      - indigo-framing
+      - xtask
+      - build/test scripts
+    out-of-scope:
+      - >-
+        A compromised VioletOS kernel, hypervisor, or host OS, or a malicious
+        process holding equivalent capabilities/privileges
+      - >-
+        Physical device extraction or hardware-level attacks (e.g. reading
+        /data directly off the device)
+      - >-
+        Vulnerabilities in upstream dependencies (e.g. matrix-sdk-crypto, ruma,
+        rustls, ring, or vendored crates); report those upstream
+      - >-
+        Whole-volume rollback of /data to a consistent older snapshot
+        (session, crypto-store, and outbox state; the outbox has no rollback
+        detection)
+      - Issues in VioletOS itself; report those to the VioletOS maintainers
+
+repository:
+  status: active
+  url: https://github.com/Sami-Gor/indigo
+  accepts-change-request: true
+  accepts-automated-change-request: true
+  # bug-fixes-only: omitted — CONTRIBUTING.md accepts pull requests for changes
+  #   generally; no policy restricting the repo to bug fixes is documented.
+  # no-third-party-packages: the workspace depends on external crates (Cargo.lock).
+  no-third-party-packages: false
+  core-team:
+    - name: Sami-Gor
+      primary: true
+      social: https://github.com/Sami-Gor
+  license:
+    url: https://github.com/Sami-Gor/indigo/blob/main/LICENSE
+    expression: Apache-2.0
+  security:
+    assessments:
+      self:
+        # THREAT_MODEL.md and docs/AUDIT_STATUS.md are the only self-assessment
+        # artifacts published in the repo; there is no third-party assessment.
+        comment: >-
+          Threat model and accepted risks are documented in THREAT_MODEL.md;
+          audit triage status is recorded in docs/AUDIT_STATUS.md. No formal
+          third-party assessment is published.
+        evidence: https://github.com/Sami-Gor/indigo/blob/main/THREAT_MODEL.md
+    # champions: omitted — no security champions are documented in the repo.
+    # tools: omitted — no machine-readable security-tool/attestation metadata
+    #   (versions, rulesets, results) is published in the repo.
+  documentation:
+    security-policy: https://github.com/Sami-Gor/indigo/blob/main/SECURITY.md
+  release:
+    # automated-pipeline: false — no release workflow exists in
+    #   .github/workflows/; GitHub releases and crates.io publishes are done
+    #   manually.
+    automated-pipeline: false
+    distribution-points:
+      - uri: https://github.com/Sami-Gor/indigo/releases
+        comment: GitHub Releases — source-only prereleases through v0.1.0-alpha.4
+      - uri: https://crates.io/crates/indigo-framing
+        comment: >-
+          crates.io — indigo-framing 0.1.0-alpha.4 is published; no other
+          crate is published (SECURITY.md)
+    # changelog: omitted — the repository has no changelog file or changelog URL.
+    # license: omitted — releases use the same Apache-2.0 license as the repository.
+    # attestations: omitted — no release attestations exist in the repo.
