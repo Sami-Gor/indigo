@@ -2,6 +2,8 @@
 
 Date: 2026-12-22
 
+Note: pin references in this report reflect the state at time of writing.
+
 > **Historical snapshot (Stage 1 closeout).** Statements below about Stage 2
 > describe the state at this date. Stage 2 was subsequently completed through
 > CP4 and landed on `main` at `8088c7fa736e2cffb98214be139acda637cef84f` (see `README.md` and
@@ -9,7 +11,7 @@ Date: 2026-12-22
 
 ## Pins
 
-- Combined VioletOS: `262b9f2ac2a462dc34b758f72cc566b5e422dd0c` (`indigo-phase1-combined`, merge of `b9a728a` entropy-trusted-source and `f5e210f` ipc-capability-scoped from `d9f05704`)
+- Combined VioletOS: `23da419e3160384100f50df33b4c36ab7ba1661a` (`indigo-phase1-combined`, merge of `b9a728a` entropy-trusted-source and `f5e210f` ipc-capability-scoped from `d9f05704`)
 - Combined verification: `make test-unit` (350 passed, 0 failed), `tests/integration/run.sh entropy` (9 passed in both page profiles), `tests/integration/run.sh ipc` (7 passed in both page profiles), `make qemu-image && make test-system` (exit 0, including entropy and IPC layers)
 - Stage 1 changes are in this Indigo commit; Stage 2 had not started at this Stage 1 closeout (historical; later completed at `main` `8088c7fa736e2cffb98214be139acda637cef84f`)
 - Toolchain: `rustc 1.91.1 (ed61e7d7e 2025-11-07)`, AArch64 musl static-PIE, `#![forbid(unsafe_code)]` in both crates and binaries

@@ -189,10 +189,15 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
   `/data/indigo-core/session-epoch.manifest`, a MAC-sealed manifest (epoch
   header plus MAC under the session cipher; see
   `indigo-core/src/store.rs` around lines 36-46 and 334-363). A zeroed or
-  lowered epoch file cannot reset a positive sealed baseline. Rolling the
-  whole `/data` volume back to a consistent older snapshot that contains
-  `session.enc`, `session-epoch`, and the manifest is outside what this
-  in-app check can observe.
+  lowered epoch file cannot reset a positive sealed baseline.
+- The crypto store has its own manifest plus external-anchor rollback check
+  (`indigo-core/src/store.rs:22-30`,
+  `vendor/matrix-sdk-sqlite/src/integrity.rs:1-11`). The outbox has no
+  rollback manifest or deletion/rollback detection yet (#54).
+- Scope limit: rolling the whole `/data` volume back to a consistent older
+  snapshot that includes `session.enc`, `session-epoch`, the sealed manifest,
+  the crypto-store manifest/anchor, and outbox records is outside what these
+  in-app checks can observe.
 
 ### Memory hygiene
 
@@ -234,7 +239,7 @@ handset gates, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 - Vulnerabilities in upstream dependencies (e.g. `matrix-sdk-crypto`, `ruma`,
   `rustls`, `ring`, or vendored crates): please report those upstream. A heads-up
   to us so we can bump `Cargo.lock` is still welcome.
-- Whole-volume rollback of `/data` to a consistent older snapshot containing
-  `session.enc`, `session-epoch`, and `session-epoch.manifest` (see the scope
-  note above).
+- Whole-volume rollback of `/data` to a consistent older snapshot (see the
+  scope note above), including the session, crypto-store, and outbox state;
+  the outbox currently has no rollback detection (#54).
 - Issues in VioletOS itself; report those to the VioletOS maintainers.
